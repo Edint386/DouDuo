@@ -13,6 +13,11 @@ private final class DYWeakScriptHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+/// 直播间账号模式：游客模式下弹幕页用独立存储，不带任何登录 cookie，也不允许点赞/发言。
+enum DYLiveAccountMode {
+    static let key = "douyin_live_guest_v1"
+}
+
 @MainActor
 final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
     @Published private(set) var messages: [DYLiveIMEvent] = []
@@ -38,7 +43,11 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     @Published private(set) var composer: Composer = .loading
     /// 这个会话能不能原生直发：能的话完全不依赖官网输入框有没有渲染出来
     @Published private(set) var canSendNatively = false
-    let web: WKWebView
+    private(set) var web: WKWebView
+    /// 游客模式：弹幕页用独立的非持久化存储，不带登录 cookie；点赞 / 发言一律关闭
+    private(set) var guest = UserDefaults.standard.bool(forKey: DYLiveAccountMode.key)
+    /// 换了 WebView 实例（切换账号模式）时自增，宿主据此重新挂载
+    @Published private(set) var webGeneration = 0
     private var timer: Timer?
     private var room: String?
     /// 网页里拿到的数字 room_id（原生发言要用它，URL 末尾那串是 web_rid）
@@ -51,8 +60,15 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     private var generation = UUID()
 
     override init() {
+        web = Self.makeWeb(guest: guest, delegate: nil)
+        super.init()
+        adopt(web)
+    }
+
+    private static func makeWeb(guest: Bool, delegate: WKNavigationDelegate?) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default()
+        // 游客模式不碰 App 的登录存储：独立、非持久化，页面看不到任何 cookie
+        cfg.websiteDataStore = guest ? .nonPersistent() : .default()
         cfg.mediaTypesRequiringUserActionForPlayback = .all
         cfg.allowsInlineMediaPlayback = true
         // 直播间页面会自己拉流播放：一律掐掉，只要聊天区
@@ -61,12 +77,32 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         cfg.userContentController.addUserScript(WKUserScript(source: Self.imHookJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         DYKeyStateProbe.install(in: cfg, tag: "livechat")
         DYLogoutBlock.install(in: cfg)
-        web = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 800), configuration: cfg)
-        web.customUserAgent = DouyinWeb.userAgent
-        super.init()
-        web.navigationDelegate = self
-        web.configuration.userContentController.add(DYWeakScriptHandler(self), name: Self.imHandler)
-        Self.installLeanRules(on: web)
+        let w = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 800), configuration: cfg)
+        w.customUserAgent = DouyinWeb.userAgent
+        w.navigationDelegate = delegate
+        return w
+    }
+
+    private func adopt(_ w: WKWebView) {
+        web = w
+        w.navigationDelegate = self
+        w.configuration.userContentController.removeScriptMessageHandler(forName: Self.imHandler)
+        w.configuration.userContentController.add(DYWeakScriptHandler(self), name: Self.imHandler)
+        Self.installLeanRules(on: w)
+        webGeneration += 1
+    }
+
+    /// 切换游客模式。存储只在 WebView 创建时能定，所以整个换一个实例。
+    /// 返回 true 表示 WebView 被换掉了，调用方要重新 open 当前房间。
+    @discardableResult
+    func setGuest(_ on: Bool) -> Bool {
+        guard on != guest else { return false }
+        guest = on
+        UserDefaults.standard.set(on, forKey: DYLiveAccountMode.key)
+        DYLiveModel.log("DDCHAT guest=\(on ? 1 : 0)")
+        close()
+        adopt(Self.makeWeb(guest: on, delegate: self))
+        return true
     }
 
     /// 评论区只读聊天文字：直播间页面的图片、字体、视频、音频一律不下载。
@@ -105,6 +141,10 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
         }
+        if guest {
+            canSendNatively = false
+            return
+        }
         Task { [weak self] in
             let logged = await DYNativeCookies.loggedIn()
             let ok = DYNative.enabled && logged
@@ -115,6 +155,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
 
     /// 在官网编辑器提交，并等待 /webcast/room/chat/ 的真实业务确认；不自动重试。
     func send(_ text: String) async -> String? {
+        if guest { return "游客模式下不能发言" }
         guard let targetRoom = room else { return "评论区连接中，请稍后再试" }
         let token = generation
         // 先走原生直发（跟发评论同一套签名），失败再回到网页里由官方编辑器提交
@@ -169,6 +210,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     /// 返回需要给用户看的提示（目前只有未登录）；其余情况返回 nil。
     func like() async -> String? {
         guard let targetRoom = room else { return nil }
+        if guest { DYLiveModel.log("DDLIKE live state=skipped why=guest"); return nil }
         pendingLikes += 1
         scheduleLikeFlush(for: targetRoom)
         if (await DYNativeCookies.load()).map["sessionid"].map({ $0.isEmpty }) ?? true {
@@ -597,17 +639,24 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
 
 /// 挂进窗口，JS 定时器 / WebSocket 才不被系统节流
 struct DYLiveChatHost: UIViewRepresentable {
-    let chat: DYLiveChat
+    @ObservedObject var chat: DYLiveChat
     func makeUIView(context: Context) -> UIView {
         let v = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         v.clipsToBounds = true
         v.isUserInteractionEnabled = false
         v.accessibilityElementsHidden = true
-        chat.web.alpha = 0.01
-        v.addSubview(chat.web)
+        attach(chat.web, to: v)
         return v
     }
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    /// 切换游客模式会整个换掉 WebView 实例：把旧的摘掉、新的挂上
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if uiView.subviews.first !== chat.web { attach(chat.web, to: uiView) }
+    }
+    private func attach(_ web: WKWebView, to host: UIView) {
+        host.subviews.forEach { $0.removeFromSuperview() }
+        web.alpha = 0.01
+        host.addSubview(web)
+    }
 }
 
 /// 抖音直播同款：左下角滚动聊天列表，最新的在最下面。

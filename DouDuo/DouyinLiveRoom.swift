@@ -1577,6 +1577,7 @@ struct DYLiveFeed: View {
     @State private var viewportMinY: CGFloat = 0
     @State private var viewportMaxY: CGFloat = 0
     @AppStorage("douyin_danmaku_v1") private var danmakuOn = true
+    @AppStorage(DYLiveAccountMode.key) private var liveGuest = false
     @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
     @Environment(\.dyHingeClosed) private var hingeClosedRoot
     /// 系统只通过 onHingeChange 给出开合。没收到回调前保持不支持，继续整屏。
@@ -1792,6 +1793,15 @@ struct DYLiveFeed: View {
                 if queuedSend != nil { queuedSend = nil; sendError = "直播发言需要先登录" }
             case .loading, .unavailable:
                 break
+            }
+        }
+        .onChange(of: liveGuest, initial: true) { _, guest in
+            // 换了 WebView 实例：当前这一间重新连一次，弹幕不会因切换模式断掉
+            if chat.setGuest(guest), let rid = chatTarget {
+                Task {
+                    try? await Task.sleep(for: .milliseconds(150))
+                    chat.open(rid)
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
@@ -2322,6 +2332,7 @@ struct DYLiveFeed: View {
                                    isolationID: "\(bridge.followSession):\(room.id)",
                                    bridge: bridge, onAuthor: { liveAuthor = $0 },
                                    onLike: { await chat.like() },
+                                   guest: liveGuest,
                                    showsPreviewFill: classicPreviewChrome)
                         .containerRelativeFrame([.horizontal, .vertical])
                         .contentShape(Rectangle())
@@ -2420,6 +2431,17 @@ struct DYLiveFeed: View {
     }
 
     private var commentInput: some View {
+        Group {
+        if liveGuest {
+            // 游客模式：不渲染输入框，只留一句说明，避免误点后弹登录
+            HStack(spacing: 8) {
+                Image(systemName: "eye").font(.system(size: 15, weight: .regular))
+                Text("游客模式 · 仅观看").font(.subheadline)
+            }
+            .foregroundStyle(foreground.opacity(0.75))
+            .padding(.horizontal, 14).frame(height: 44).ddMediaGlassCapsule()
+            .accessibilityIdentifier("live.chat.guest")
+        } else {
         VStack(alignment: .leading, spacing: 4) {
             if let sendError { Text(sendError).font(.caption).foregroundStyle(theme.status.warning.color(for: scheme)) }
             if emojiOpen { DYLiveEmojiPanel { draft += $0 } }
@@ -2451,6 +2473,8 @@ struct DYLiveFeed: View {
                 }
             }
         }
+        }
+        }
     }
 
     /// 输入框提示：登录墙 / 禁言 / 加载中要分开说，不能一律显示「连接中」
@@ -2476,6 +2500,7 @@ struct DYLiveFeed: View {
     private var sendLabel: String { queuedSend != nil ? "待发送" : "发送" }
 
     private func sendComment() {
+        guard !liveGuest else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !sending else { return }
         guard chatRoom != nil else { sendError = "评论区连接中，稍后再试"; return }
@@ -2566,6 +2591,8 @@ private struct DYLiveRoomPage: View {
     var onAuthor: (DYAweme.Author) -> Void = { _ in }
     /// 双击屏幕点赞：返回给用户看的提示（nil = 点上了或静默忽略）
     var onLike: () async -> String? = { nil }
+    /// 游客模式：不加载账号，点赞 / 关注 / 发言全部关掉
+    var guest = false
     var showsPreviewFill = true
     /// 双击点赞时屏幕上冒的爱心（每次点击一个，带触点位置）
     @State private var likeHearts: [DYLiveLikeHeart] = []
@@ -2589,6 +2616,7 @@ private struct DYLiveRoomPage: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
             likeHearts.removeAll { $0.id == heart.id }
         }
+        guard !guest else { return }
         Task {
             if let tip = await onLike() {
                 likeToast = tip
@@ -2702,6 +2730,8 @@ private struct DYLiveRoomPage: View {
                                 HStack(alignment: .bottom, spacing: 10) {
                                     input
                                     // 送礼物要花抖币：打开这一间的官网页面，用抖音自己的送礼和支付确认流程，App 不代发
+                                    // 游客模式下没有账号，礼物入口不显示
+                                    if !guest {
                                     Button { onWeb(room.webURL) } label: {
                                         Image(systemName: "gift.fill").font(.system(size: 19, weight: .semibold))
                                             .foregroundStyle(Color(red: 1.0, green: 0.36, blue: 0.55))
@@ -2710,6 +2740,7 @@ private struct DYLiveRoomPage: View {
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("送礼物（打开官网直播间）")
                                     .accessibilityIdentifier("live.room.gift")
+                                    }
                                     ShareLink(item: room.webURL, subject: Text(room.owner),
                                               message: Text(room.title.isEmpty ? "\(room.owner) 正在直播" : "\(room.owner) 正在直播：\(room.title)")) {
                                         Image(systemName: "arrowshape.turn.up.right.fill").font(.system(size: 18, weight: .semibold))
@@ -2902,7 +2933,7 @@ private struct DYLiveRoomPage: View {
                 .disabled(room.ownerAuthor == nil)
                 .accessibilityLabel("主播 \(room.owner)，打开主页")
                 .accessibilityIdentifier("live.room.owner")
-                if room.ownerAuthor != nil, !ownerFollowed {
+                if !guest, room.ownerAuthor != nil, !ownerFollowed {
                     Button { Task { await followOwner() } } label: {
                         ZStack {
                             Text("关注").opacity(followBusy ? 0 : 1)
@@ -2929,7 +2960,7 @@ private struct DYLiveRoomPage: View {
     }
 
     private func followOwner() async {
-        guard let author = room.ownerAuthor, !followBusy, !ownerFollowed else { return }
+        guard !guest, let author = room.ownerAuthor, !followBusy, !ownerFollowed else { return }
         followBusy = true
         defer { followBusy = false }
         let failure: String?

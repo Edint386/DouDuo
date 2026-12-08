@@ -21,6 +21,7 @@ struct DYSettingsScreen: View {
     @AppStorage(DYFeedExtras.adKey) private var feedAds = true
     @AppStorage(DYFeedExtras.productKey) private var feedProduct = true
     @AppStorage("douyin_danmaku_v1") private var danmakuEnabled = true
+    @AppStorage(DYLiveAccountMode.key) private var liveGuest = false
     @AppStorage(DYDanmakuPolicy.densityKey) private var density = DYDanmakuPolicy.Density.standard.rawValue
     @AppStorage(DYDanmakuStyle.fontSizeKey) private var danmakuFontSize = DYDanmakuStyle.defaultFontSize
     @AppStorage(DYDanmakuStyle.opacityKey) private var danmakuOpacity = DYDanmakuStyle.defaultOpacity
@@ -160,6 +161,15 @@ struct DYSettingsScreen: View {
                             .accessibilityIdentifier("settings.dm.notify")
                     }
                 } header: { Text("私信") }
+
+                Section {
+                    DDSettingRow(icon: "person.crop.circle.badge.questionmark", tint: DDSettingTint.blue,
+                                 title: "直播间游客模式",
+                                 subtitle: "进直播间不加载账号：弹幕单独连接，不能点赞和发言") {
+                        Toggle("直播间游客模式", isOn: $liveGuest).labelsHidden().tint(Color(uiColor: .systemGreen))
+                            .accessibilityIdentifier("settings.live.guest")
+                    }
+                } header: { Text("直播") }
 
                 Section {
                     NavigationLink {

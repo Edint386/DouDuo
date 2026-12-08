@@ -4921,6 +4921,42 @@ final class DouDuoUITests: XCTestCase {
         }
     }
 
+    /// 直播间游客模式：设置页开关 → 进房后输入框换成「仅观看」，点赞/关注/礼物都不出现，也不发请求。
+    func testLiveGuestModeHidesAccountActions() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["DOUDUO_CHROME_MODE"] = "duoClassic"
+        app.launchArguments += ["-douyin_muted_v1", "YES", "-douyin_live_guest_v1", "YES"]
+        app.launchEnvironment["DOUDUO_STARTLIVE"] = "1"
+        app.launchEnvironment["DOUDUO_AUTOLIVEROOM"] = "1"
+        app.launch()
+        XCTAssertTrue(app.buttons["live.room.close"].waitForExistence(timeout: 35), "应直接进房")
+        let guest = app.otherElements["live.chat.guest"]
+        XCTAssertTrue(guest.waitForExistence(timeout: 20), "游客模式应显示仅观看，而不是输入框")
+        XCTAssertFalse(app.textFields["live.chat.input"].exists, "游客模式不能出现可输入框")
+        XCTAssertFalse(app.buttons["live.chat.send"].exists, "游客模式不能出现发送按钮")
+        XCTAssertFalse(app.buttons["live.room.follow"].exists, "游客模式不能出现关注")
+        XCTAssertFalse(app.buttons["live.room.gift"].exists, "游客模式不能出现礼物")
+        attach(app, "live-guest-mode")
+        print("DDGUEST_UI watch-only=true input=false send=false follow=false gift=false")
+        fflush(stdout)
+        app.terminate()
+    }
+
+    /// 游客模式退出后恢复：不写这个偏好时，输入框应照常存在。
+    func testLiveNonGuestKeepsComposer() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["DOUDUO_CHROME_MODE"] = "duoClassic"
+        app.launchArguments += ["-douyin_muted_v1", "YES", "-douyin_live_guest_v1", "NO"]
+        app.launchEnvironment["DOUDUO_STARTLIVE"] = "1"
+        app.launchEnvironment["DOUDUO_AUTOLIVEROOM"] = "1"
+        app.launch()
+        XCTAssertTrue(app.buttons["live.room.close"].waitForExistence(timeout: 35), "应直接进房")
+        XCTAssertTrue(app.textFields["live.chat.input"].waitForExistence(timeout: 35), "非游客模式输入框必须照常出现")
+        XCTAssertFalse(app.otherElements["live.chat.guest"].exists)
+        attach(app, "live-normal-mode")
+        app.terminate()
+    }
+
     /// 只输入草稿、不点击发送；验证真实隐藏网页就绪后，原生发送按钮才可用。
     func testLiveComposerReadyWithoutSending() throws {
         let app = XCUIApplication()
