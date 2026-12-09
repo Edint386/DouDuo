@@ -41,7 +41,7 @@ final class DYLiveOrientation: ObservableObject {
     func foldChanged(to status: DYLiveHingeStatus) {
         switch status {
         case .fullyOpen, .closed:
-            if lock != nil { followSystem() }
+            if Self.lock != nil { followSystem() }
         case .partiallyOpen, .unsupported:
             break
         }
