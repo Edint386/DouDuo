@@ -36,6 +36,9 @@ struct DYUser: Decodable, Equatable {
     let likes: Int
     let works: Int
     let ip: String?
+    /// 正在直播时的数字房间号（room_id）；没在播是空串。主页头像据此显示「直播中」。
+    /// 可选：老缓存 / 不返回该字段的接口回包缺这个键时不能整体解码失败。
+    let liveRoomID: String?
     /// 仅「我的」页使用。作者页不读取，避免把别人的封面画进当前资料卡。
     let cover: String?
 }
@@ -682,6 +685,7 @@ extension DouyinBridge {
     const umap = u => u ? ({ name: u.nickname || '', avatar: first(u.avatar_larger) || first(u.avatar_thumb), signature: u.signature || '',
       secUid: u.sec_uid || '', uid: u.uid ? String(u.uid) : '', followers: u.follower_count || u.mplatform_followers_count || 0, following: u.following_count || 0,
       likes: u.total_favorited || 0, works: u.aweme_count || 0, ip: u.ip_location || null,
+      liveRoomID: u.room_id_str || (u.room_id ? String(u.room_id) : ''),
       cover: coverOf(u.cover_url) || coverOf(u.white_cover_url) }) : null;
     """#
 
@@ -2512,7 +2516,7 @@ struct DYMineScreen: View {
         if ProcessInfo.processInfo.environment["DOUDUO_SELF_FIXTURE"] == "1" {
             user = DYUser(name: "测试账号", avatar: nil, signature: "这是一段测试用的个人简介，用来检查页头布局。",
                           secUid: "fixture", uid: "1", followers: 1280, following: 96, likes: 35600, works: 42,
-                          ip: "IP属地：广东", cover: nil)
+                          ip: "IP属地：广东", liveRoomID: nil, cover: nil)
             userErr = nil
             if user != nil { models = [:]; ensure(kind) }
             return
@@ -3029,14 +3033,19 @@ struct DYUserHeader: View {
     /// 「关注 / 粉丝」数字可点（传了回调才显示为按钮）；不传保持纯展示，作者页不受影响
     var onFollowing: (() -> Void)? = nil
     var onFollowers: (() -> Void)? = nil
+    /// 正在直播：传了才在头像上画「直播中」并允许点进直播间
+    var onLive: (() -> Void)? = nil
+    private var liveRoomID: String { user.liveRoomID ?? "" }
+    private var isLive: Bool { !liveRoomID.isEmpty && liveRoomID != "0" }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 14) {
-                CachedAsyncImage(url: user.avatar.flatMap(URL.init(string:))) { img in img.resizable().scaledToFill() }
-                    placeholder: { Color.primary.opacity(0.1) }
-                    .frame(width: 72, height: 72).clipShape(Circle())
+                avatar
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(user.name).font(.title3.weight(.bold)).foregroundStyle(Color.primary)
+                    HStack(spacing: 6) {
+                        Text(user.name).font(.title3.weight(.bold)).foregroundStyle(Color.primary)
+                        if isLive { liveBadge }
+                    }
                     if let ip = user.ip, !ip.isEmpty {
                         Text(ip).font(.caption).foregroundStyle(Color.primary.opacity(0.55))
                     }
@@ -3054,6 +3063,29 @@ struct DYUserHeader: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    /// 头像：正在直播时可点，直接进这一间直播间
+    @ViewBuilder private var avatar: some View {
+        let image = CachedAsyncImage(url: user.avatar.flatMap(URL.init(string:))) { img in img.resizable().scaledToFill() }
+            placeholder: { Color.primary.opacity(0.1) }
+            .frame(width: 72, height: 72).clipShape(Circle())
+        if isLive, let onLive {
+            Button(action: onLive) { image }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(user.name) 正在直播，进入直播间")
+                .accessibilityIdentifier("douyin.author.avatar.live")
+        } else {
+            image
+        }
+    }
+
+    private var liveBadge: some View {
+        Text("直播中").font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(Capsule().fill(Color.pink))
+            .accessibilityIdentifier("douyin.author.live.badge")
+    }
+
     private func stat(_ n: Int, _ t: String) -> some View {
         HStack(spacing: 4) {
             Text(DYFormat.count(n)).font(.subheadline.weight(.bold)).foregroundStyle(Color.primary)
@@ -3105,11 +3137,16 @@ struct DYAuthorScreen: View {
     @State private var blockBusy = false
     @State private var confirmBlock = false
     @State private var player: DYAuthorPlay?
+    /// 主页头像点进直播间：再叠一层，不依赖外层谁创建的
+    @State private var liveRoom: DYLiveRoom?
+    @StateObject private var liveModel = DYLiveModel()
+    @State private var liveOpening = false
+    @State private var liveError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let u = user {
-                DYUserHeader(user: u)
+                DYUserHeader(user: u, onLive: { openLive(u) })
             } else if let err {
                 Text(err).foregroundStyle(Color.primary.opacity(0.7)).font(.footnote)
             } else {
@@ -3129,6 +3166,9 @@ struct DYAuthorScreen: View {
             }
             if let followMsg {
                 Text(followMsg).font(.caption2).foregroundStyle(.orange)
+            }
+            if let liveError {
+                Text(liveError).font(.caption2).foregroundStyle(.orange)
             }
             DYGrid(items: posts, hasMore: hasMore, loading: loading, error: postErr, onLoadMore: { requestMore() }, onOpen: { i in
                 onWorkPresentationChange?(true)
@@ -3166,6 +3206,12 @@ struct DYAuthorScreen: View {
         } message: {
             Text(blocked ? "解除拉黑后，对方可以搜索到你，可以给你发私信" : "拉黑后，对方将无法搜索到你，也不能给你发私信")
         }
+        .fullScreenCover(item: $liveRoom) { room in
+            NavigationStack {
+                DYLiveFeed(bridge: bridge, model: liveModel, onWeb: onWeb)
+                    .onAppear { liveModel.open(room) }
+            }
+        }
         .fullScreenCover(item: $player, onDismiss: {
             onWorkPresentationChange?(false)
             // 从主页点开作品看完回来：「刚刚看过」换成最后停留的那条
@@ -3194,6 +3240,24 @@ struct DYAuthorScreen: View {
             #endif
             _ = await loadPosts()
             await locateRecent(s)
+        }
+    }
+
+    /// 主页头像点进直播间：资料接口只回数字 room_id，先换出线路和 web_rid。
+    private func openLive(_ u: DYUser) {
+        let roomID = u.liveRoomID ?? ""
+        guard !roomID.isEmpty, roomID != "0", !liveOpening else { return }
+        liveOpening = true
+        liveError = nil
+        Task {
+            let room = await DYLiveEnterClient.room(fromRoomID: roomID, fallbackName: u.name, fallbackAvatar: u.avatar)
+            liveOpening = false
+            guard let room else {
+                liveError = "这个直播间已经下播了"
+                return
+            }
+            DYLiveModel.log("DDAUTHOR open-live room=\(room.id.suffix(6)) webRid=\(room.webRid.isEmpty ? "-" : "ok")")
+            liveRoom = room
         }
     }
 
@@ -3673,7 +3737,7 @@ private struct DYSelfProfileBackdropPreview: View {
             DYUserHeader(user: DYUser(
                 name: "预览", avatar: nil, signature: "封面预览",
                 secUid: "preview", uid: "0", followers: 12, following: 3,
-                likes: 40, works: 5, ip: nil, cover: cover))
+                likes: 40, works: 5, ip: nil, liveRoomID: nil, cover: cover))
                 .padding(16)
             Spacer(minLength: 0)
         }

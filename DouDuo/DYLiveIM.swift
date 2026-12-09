@@ -112,6 +112,18 @@ enum DYGzip {
 struct DYLiveBadge: Equatable, Hashable {
     var url: String
     var aspect: Double
+
+    /// 粉丝灯牌是横向长条（官方图约 3:1），等级 / 管理牌接近方形。
+    /// 服务端 Image 里没有类型字段，只能按宽高比区分。
+    var isFansBadge: Bool { aspect >= 2 }
+
+    /// 灯牌里带文字，和等级牌一样压成 16pt 会糊成一片，单独抬高。
+    var displayHeight: Double { isFansBadge ? 20 : 16 }
+
+    /// 灯牌比等级牌宽得多，上限也放宽一档，否则长昵称会被挤断。
+    var displayWidth: Double {
+        displayHeight * min(max(aspect, 0.5), isFansBadge ? 6 : 4)
+    }
 }
 
 /// 直播间头部要的状态：本场点赞、在线人数、前三名观众头像。只更新收到的那几项。

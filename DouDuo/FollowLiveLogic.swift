@@ -559,6 +559,13 @@ struct DYLiveEnterStreams: Equatable {
     var likeCount: Int? = nil
     var viewers: String? = nil
     var totalViewers: String? = nil
+    /// 回包里的 owner.web_rid：按数字 room_id 进房时靠它补出 web_rid，否则弹幕页连不上。
+    var webRid: String? = nil
+    var ownerName: String? = nil
+    var ownerAvatar: String? = nil
+    var ownerSec: String? = nil
+    var ownerUID: String? = nil
+    var portrait: Bool? = nil
 
     /// 回包里的房间状态：2 在播，4 已下播；回包不对返回 nil
     static func roomStatus(_ data: Data) -> Int? {
@@ -598,11 +605,22 @@ struct DYLiveEnterStreams: Equatable {
         }
         let stats = room["stats"] as? [String: Any]
         let viewers = (stats?["user_count_str"] as? String) ?? (room["user_count_str"] as? String)
+        let owner = room["owner"] as? [String: Any]
+        let webRid = (owner?["web_rid"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let avatarList = (owner?["avatar_thumb"] as? [String: Any])?["url_list"] as? [String]
+        let ownerSec = (owner?["sec_uid"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let ownerUID = (owner?["id_str"] as? String) ?? ((owner?["id"] as? NSNumber)?.stringValue)
         return DYLiveEnterStreams(id: id, flv: flvAll.filter { avc.contains($0.value) }, hls: hls,
                                   def: su["default_resolution"] as? String,
                                   likeCount: (room["like_count"] as? NSNumber)?.intValue,
                                   viewers: viewers?.isEmpty == false ? viewers : nil,
-                                  totalViewers: (stats?["total_user_str"] as? String).flatMap { $0.isEmpty ? nil : $0 })
+                                  totalViewers: (stats?["total_user_str"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                                  webRid: webRid,
+                                  ownerName: (owner?["nickname"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                                  ownerAvatar: avatarList?.first,
+                                  ownerSec: ownerSec,
+                                  ownerUID: ownerUID,
+                                  portrait: (su["stream_orientation"] as? NSNumber).map { $0.intValue != 2 })
     }
 }
 

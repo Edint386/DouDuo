@@ -35,6 +35,18 @@ final class DYLiveOrientation: ObservableObject {
         currentlyLandscape ? exit() : enter()
     }
 
+    /// 折叠形态变了（外屏 → 内屏，或反过来）：把方向锁交还系统。
+    /// 锁是进程级的，外屏点过横屏后展开内屏，页面没消失、onDisappear 不触发，
+    /// 锁会一直留着，内屏再点按钮就是反复请求一个已经达成的状态，看起来「没反应」。
+    func foldChanged(to status: DYLiveHingeStatus) {
+        switch status {
+        case .fullyOpen, .closed:
+            if lock != nil { followSystem() }
+        case .partiallyOpen, .unsupported:
+            break
+        }
+    }
+
     private func apply(_ mask: UIInterfaceOrientationMask?) {
         Self.lock = mask
         landscape = (mask == UIInterfaceOrientationMask.landscape)
@@ -50,10 +62,12 @@ final class DYLiveOrientation: ObservableObject {
         DYLiveModel.log("DDLIVE_ROTATE mask=\(mask.map { String($0.rawValue) } ?? "system")")
     }
 
-    /// 前台活跃的那个 scene；找不到就退到第一个连接的。
+    /// 当前有 keyWindow 的那个 scene。Duo 展开/折叠可能换 scene，
+    /// 只按 foregroundActive 取第一个会把旋转请求发给不再显示的那一个。
     private static var keyScene: UIWindowScene? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let active = scenes.filter { $0.activationState == .foregroundActive }
+        return active.first { $0.keyWindow != nil } ?? active.first ?? scenes.first { $0.keyWindow != nil }
     }
 }
 

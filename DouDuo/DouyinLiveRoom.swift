@@ -67,27 +67,60 @@ enum DYLiveEnterClient {
     }
 
     static func streams(webRid: String) async -> DYLiveEnterStreams? {
-        guard !webRid.isEmpty else { return nil }
+        await enter(webRid: webRid, roomID: nil)
+    }
+
+    /// 搜索用户结果只给数字 room_id：先换出线路和 owner.web_rid，拼成直播间再进房。
+    static func room(fromRoomID roomID: String, fallbackName: String = "", fallbackAvatar: String? = nil) async -> DYLiveRoom? {
+        guard let s = await streams(roomID: roomID) else { return nil }
+        let webRid = s.webRid ?? ""
+        return DYLiveRoom(id: s.id.isEmpty ? roomID : s.id,
+                          webRid: webRid,
+                          title: "",
+                          owner: s.ownerName ?? fallbackName,
+                          avatar: s.ownerAvatar ?? fallbackAvatar,
+                          cover: nil,
+                          viewers: s.viewers ?? "",
+                          hls: s.hls,
+                          flv: s.flv,
+                          portrait: s.portrait ?? true,
+                          def: s.def,
+                          ownerSec: s.ownerSec,
+                          ownerUID: s.ownerUID,
+                          ownerFollow: nil)
+    }
+
+    /// 只知道数字房间 id 时用（搜索用户结果只回 room_id，没有 web_rid）。
+    /// 进房接口同时认 `web_rid` 和 `room_id`，回包里会带 owner.web_rid，拿到后弹幕页才能连上。
+    static func streams(roomID: String) async -> DYLiveEnterStreams? {
+        await enter(webRid: nil, roomID: roomID)
+    }
+
+    private static func enter(webRid: String?, roomID: String?) async -> DYLiveEnterStreams? {
+        guard !(webRid ?? "").isEmpty || !(roomID ?? "").isEmpty else { return nil }
+        let referer = webRid.map { "https://live.douyin.com/\($0)" } ?? "https://live.douyin.com/"
         for attempt in 0..<2 {
             guard let tt = await anonymousTTWID(fresh: attempt > 0) else { return nil }
             var q = URLComponents(string: "https://live.douyin.com/webcast/room/web/enter/")!
-            q.queryItems = [("aid", "6383"), ("app_name", "douyin_web"), ("live_id", "1"), ("device_platform", "web"),
+            var items: [(String, String)] = [("aid", "6383"), ("app_name", "douyin_web"), ("live_id", "1"), ("device_platform", "web"),
                             ("language", "zh-CN"), ("enter_from", "web_live"), ("cookie_enabled", "true"),
                             ("screen_width", "1440"), ("screen_height", "900"), ("browser_language", "zh-CN"),
                             ("browser_platform", "MacIntel"), ("browser_name", "Safari"), ("browser_version", "26.0"),
-                            ("channel", "channel_pc_web"), ("enter_source", ""), ("web_rid", webRid)]
-                .map { URLQueryItem(name: $0.0, value: $0.1) }
+                            ("channel", "channel_pc_web"), ("enter_source", "")]
+            if let webRid { items.append(("web_rid", webRid)) }
+            if let roomID { items.append(("room_id", roomID)) }
+            q.queryItems = items.map { URLQueryItem(name: $0.0, value: $0.1) }
             guard let url = q.url else { return nil }
             var r = URLRequest(url: url)
             r.setValue(DouyinWeb.userAgent, forHTTPHeaderField: "User-Agent")
             r.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-            r.setValue("https://live.douyin.com/\(webRid)", forHTTPHeaderField: "Referer")
+            r.setValue(referer, forHTTPHeaderField: "Referer")
             r.setValue("ttwid=\(tt)", forHTTPHeaderField: "Cookie")
             guard let (data, resp) = try? await session.data(for: r) else { return nil }
             let http = (resp as? HTTPURLResponse)?.statusCode ?? -1
             if let s = DYLiveEnterStreams.parse(data) { return s }
             let status = DYLiveEnterStreams.roomStatus(data)
-            if status == 4 { endedRooms.insert(webRid) }
+            if status == 4 { endedRooms.insert(webRid ?? roomID ?? "") }
             DYLiveModel.log("DDLIVE_H264 why=enter-miss http=\(http) bytes=\(data.count) attempt=\(attempt) status=\(status.map(String.init) ?? "-")")
             // 空包多半是这个 ttwid 被限了：换一个再试一次；有内容但不是在播的房间就不用再试
             if !data.isEmpty { return nil }
@@ -1848,8 +1881,11 @@ struct DYLiveFeed: View {
         .onChange(of: active && model.entered, initial: true) { _, hide in DDStatusBarPolicy.shared.liveRoom = hide }
         .onDisappear { DDStatusBarPolicy.shared.liveRoom = false }
         .onLiveHingeChange { status in
+            let wasOpen = hingeStatus
             hingeStatus = status
             if status == .closed || status == .partiallyOpen { manualSplit = false }
+            // 外屏 ⇄ 内屏：方向锁是进程级的，这里交还系统，否则内屏按钮会“点了没反应”
+            if status != wasOpen { DYLiveOrientation.shared.foldChanged(to: status) }
         }
         // 分页与 drawable 共用整屏视口。键盘安全区不能把这一屏缩短，否则上一间封面会从顶上露出来。
         .ignoresSafeArea(.container, edges: .bottom)

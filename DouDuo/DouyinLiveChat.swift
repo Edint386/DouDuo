@@ -707,15 +707,17 @@ struct DYLiveChatOverlay: View {
         m.user.isEmpty ? Text("") : Text(m.user + (m.kind == .chat || m.kind == .emoji ? "：" : " ")).foregroundStyle(Self.nameColor)
     }
 
-    /// 昵称前的徽章（等级 / 粉丝团 / 管理），官方下发的图片，按宽高比排成 16pt 高
+    /// 昵称前的徽章（等级 / 粉丝团 / 管理），官方下发的图片，按宽高比排好；
+    /// 灯牌里带字，比等级牌高一些才看得清。
     @ViewBuilder private func badges(_ m: DYLiveIMEvent) -> some View {
         if !m.badges.isEmpty {
             HStack(spacing: 3) {
                 ForEach(m.badges, id: \.self) { b in
                     CachedAsyncImage(url: URL(string: b.url)) { $0.resizable().scaledToFit() } placeholder: { Color.clear }
-                        .frame(width: 16 * min(max(b.aspect, 0.5), 4), height: 16)
+                        .frame(width: b.displayWidth, height: b.displayHeight)
                 }
             }
+            .frame(height: 20)
             .accessibilityHidden(true)
         }
     }
@@ -750,8 +752,8 @@ struct DYLiveChatOverlay: View {
             (name(m) + Text(m.text).foregroundStyle(.white.opacity(0.75)))
                 .font(.system(size: 14)).lineLimit(1)
         case .chat:
-            HStack(alignment: .top, spacing: 4) {
-                badges(m).padding(.top, 1)
+            HStack(alignment: .center, spacing: 4) {
+                badges(m)
                 (name(m) + emoji.rich(m.text).foregroundStyle(.white))
                     .font(.system(size: 15))
                     .lineLimit(2)
