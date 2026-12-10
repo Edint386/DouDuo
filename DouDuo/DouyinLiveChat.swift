@@ -717,18 +717,31 @@ struct DYLiveChatOverlay: View {
         if !m.badges.isEmpty {
             HStack(spacing: 3) {
                 ForEach(m.badges, id: \.self) { b in
-                    CachedAsyncImage(url: URL(string: b.url)) { img in
-                        img.resizable().scaledToFit()
-                            .frame(height: 17)
-                            .frame(maxWidth: 128)
-                    } placeholder: {
-                        Color.clear.frame(width: 11, height: 17)
-                    }
+                    badge(b)
                 }
             }
             .frame(height: 17)
             .accessibilityHidden(true)
         }
+    }
+
+    /// 单个徽章。有真实宽高的按原比例收；尺寸缺失的（粉丝团 / 星守护那种带字长条）
+    /// 服务端没给比例，给一个 3.2:1 的框并裁切显示，避免被压成正方形。
+    @ViewBuilder private func badge(_ b: DYLiveBadge) -> some View {
+        let w = b.displayWidth, h = b.displayHeight
+        CachedAsyncImage(url: URL(string: b.url)) { img in
+            if b.isElasticWidth {
+                img.resizable().scaledToFill()
+                    .frame(width: w, height: h)
+                    .clipped()
+            } else {
+                img.resizable().scaledToFit()
+                    .frame(width: w, height: h)
+            }
+        } placeholder: {
+            Color.clear.frame(width: w, height: h)
+        }
+        .frame(width: w, height: h)
     }
 
     @ViewBuilder private func row(_ m: DYLiveIMEvent) -> some View {

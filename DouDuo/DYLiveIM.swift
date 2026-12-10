@@ -113,15 +113,20 @@ struct DYLiveBadge: Equatable, Hashable {
     var url: String
     var aspect: Double
 
-    /// 粉丝灯牌是横向长条，等级 / 管理牌接近方形。
-    /// 服务端 Image 里没有类型字段；宽高比并不稳定（官方图标自带内边距，实测有被压到 2 以下），
-    /// 所以不再靠它区分，统一按 20pt 高排，灯牌的横向长条自然就宽出来了。
-    var displayHeight: Double { 20 }
+    /// 这个 Image 有没有真实尺寸。真机数据：普通等级牌是 32x16，
+    /// 而粉丝团/星守护那种带字的长条，服务端给的宽高是 0x0（尺寸在别处定义）。
+    var hasSize: Bool { aspect > 0 && aspect.isFinite && aspect != 1 }
 
-    /// 宽度按自身比例展开；上限放宽到 6，长灯牌才不会被截断。
+    /// 尺寸缺失 = 带字长条，给更宽的比例兜底；有尺寸的按自身比例走。
+    var displayHeight: Double { 17 }
+
     var displayWidth: Double {
-        displayHeight * min(max(aspect, 0.5), 6)
+        guard hasSize else { return displayHeight * 3.2 }
+        return displayHeight * min(max(aspect, 0.5), 6)
     }
+
+    /// 需要按图片自身比例显示（有真实宽高）还是给一个固定长条框（无尺寸）
+    var isElasticWidth: Bool { !hasSize }
 }
 
 /// 直播间头部要的状态：本场点赞、在线人数、前三名观众头像。只更新收到的那几项。
@@ -216,7 +221,8 @@ enum DYLiveIM {
         let out = raw.compactMap { img -> DYLiveBadge? in
             guard let url = imageURL(img) else { return nil }
             let h = Double(img.int(3)), w = Double(img.int(4))
-            return DYLiveBadge(url: url, aspect: h > 0 && w > 0 ? w / h : 1)
+            // 尺寸缺失时给 0，交给渲染层按“未知 = 带字长条”处理；不要默认成 1 骗自己
+            return DYLiveBadge(url: url, aspect: h > 0 && w > 0 ? w / h : 0)
         }
         // 徽章尺寸靠不靠得住只有真机数据能证明：把每张图的 w/h 与算出的比例记一次
         #if DEBUG
