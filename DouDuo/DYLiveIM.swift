@@ -113,20 +113,9 @@ struct DYLiveBadge: Equatable, Hashable {
     var url: String
     var aspect: Double
 
-    /// 这个 Image 有没有真实尺寸。真机数据：普通等级牌是 32x16，
-    /// 而粉丝团/星守护那种带字的长条，服务端给的宽高是 0x0（尺寸在别处定义）。
-    var hasSize: Bool { aspect > 0 && aspect.isFinite && aspect != 1 }
-
-    /// 尺寸缺失 = 带字长条，给更宽的比例兜底；有尺寸的按自身比例走。
+    /// 服务端给的宽高并不可靠：等级牌是 32x16，粉丝团灯牌（fansclub_level_*.png）
+    /// 给的是 0x0。所以不再用它推算显示尺寸，一律交给图片自身比例决定。
     var displayHeight: Double { 17 }
-
-    var displayWidth: Double {
-        guard hasSize else { return displayHeight * 3.2 }
-        return displayHeight * min(max(aspect, 0.5), 6)
-    }
-
-    /// 需要按图片自身比例显示（有真实宽高）还是给一个固定长条框（无尺寸）
-    var isElasticWidth: Bool { !hasSize }
 }
 
 /// 直播间头部要的状态：本场点赞、在线人数、前三名观众头像。只更新收到的那几项。
@@ -221,7 +210,7 @@ enum DYLiveIM {
         let out = raw.compactMap { img -> DYLiveBadge? in
             guard let url = imageURL(img) else { return nil }
             let h = Double(img.int(3)), w = Double(img.int(4))
-            // 尺寸缺失时给 0，交给渲染层按“未知 = 带字长条”处理；不要默认成 1 骗自己
+            // 宽高只在日志里用于诊断；渲染不再依赖它（粉丝团灯牌恒为 0x0）
             return DYLiveBadge(url: url, aspect: h > 0 && w > 0 ? w / h : 0)
         }
         // 徽章尺寸靠不靠得住只有真机数据能证明：把每张图的 w/h 与算出的比例记一次
@@ -230,9 +219,8 @@ enum DYLiveIM {
             let dims = raw.map { "\($0.int(4))x\($0.int(3))" }.joined(separator: ",")
             let aspects = out.map { String(format: "%.2f", $0.aspect) }.joined(separator: ",")
             // 无尺寸的徽章把 URL 尾段记下来：确认是图取不到，还是服务端本来就没有这张图
-            let urls = out.map { b -> String in
-                guard !b.hasSize else { return "-" }
-                return String(String(b.url.split(separator: "/").last ?? "").prefix(40))
+            let urls = out.map { b in
+                String(String(b.url.split(separator: "/").last ?? "").prefix(40))
             }.joined(separator: ",")
             // 同时把 user 里除徽章外可能放会员标识的字段号打出来，用真机数据定位星守护
             let hint = user.keys.sorted().filter { ![3, 21].contains($0) }.prefix(14)
