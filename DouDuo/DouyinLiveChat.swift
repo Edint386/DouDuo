@@ -725,23 +725,30 @@ struct DYLiveChatOverlay: View {
         }
     }
 
-    /// 单个徽章。有真实宽高的按原比例收；尺寸缺失的（粉丝团 / 星守护那种带字长条）
-    /// 服务端没给比例，给一个 3.2:1 的框并裁切显示，避免被压成正方形。
+    /// 单个徽章。
+    /// 有真实宽高的按原比例收；尺寸缺失的（粉丝团 / 星守护那种带字长条）不给固定宽度——
+    /// 之前硬留一个 3.2:1 的框，图没加载出来/本来就无效时就会在等级牌后面留一块空白。
+    /// 现在宽度交给图片自己，失败就整个收掉，不留空隙。
     @ViewBuilder private func badge(_ b: DYLiveBadge) -> some View {
-        let w = b.displayWidth, h = b.displayHeight
-        CachedAsyncImage(url: URL(string: b.url)) { img in
-            if b.isElasticWidth {
-                img.resizable().scaledToFill()
-                    .frame(width: w, height: h)
-                    .clipped()
-            } else {
-                img.resizable().scaledToFit()
-                    .frame(width: w, height: h)
+        let h = b.displayHeight
+        CachedAsyncImage(url: URL(string: b.url)) { phase in
+            switch phase {
+            case .success(let img):
+                if b.hasSize {
+                    img.resizable().scaledToFit()
+                        .frame(width: b.displayWidth, height: h)
+                } else {
+                    // 无尺寸：高度固定，宽度按图片实际比例自然展开，不裁切也不留白
+                    img.resizable().scaledToFit()
+                        .frame(height: h)
+                }
+            case .failure:
+                Color.clear.frame(width: 0, height: 0)
+            case .empty:
+                // 加载中：给一个窄占位，避免整行文字先贴紧再被推开
+                Color.clear.frame(width: b.hasSize ? b.displayWidth : 6, height: h)
             }
-        } placeholder: {
-            Color.clear.frame(width: w, height: h)
         }
-        .frame(width: w, height: h)
     }
 
     @ViewBuilder private func row(_ m: DYLiveIMEvent) -> some View {
