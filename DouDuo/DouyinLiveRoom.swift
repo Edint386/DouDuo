@@ -1999,13 +1999,15 @@ struct DYLiveFeed: View {
                 break
             }
         }
-        .onChange(of: liveGuest, initial: true) { _, guest in
-            // 换了 WebView 实例：当前这一间重新连一次，弹幕不会因切换模式断掉
-            if chat.setGuest(guest), let rid = chatTarget {
-                Task {
-                    try? await Task.sleep(for: .milliseconds(150))
-                    chat.open(rid)
-                }
+        // 只在用户真的切换开关时重建弹幕 WebView。
+        // 之前带 initial: true，弹幕页每次重建都会再走一遍 close() + 新实例，
+        // 结果是连续重开、评论永远加载不出来。
+        .onChange(of: liveGuest) { _, guest in
+            guard chat.setGuest(guest) else { return }
+            guard let rid = chatTarget else { return }
+            Task {
+                try? await Task.sleep(for: .milliseconds(200))
+                chat.open(rid)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
