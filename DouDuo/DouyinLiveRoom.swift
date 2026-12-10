@@ -187,14 +187,37 @@ enum DDLogWriter {
         }
     }
 
+    /// 写满就切一半，保留最近内容。之前不设上限，一天能涨到 20MB 以上，
+    /// devicectl 回读会超时截断，反而拿不到要查的那几行。
+    private static let maxBytes = 1_200_000
+
+    nonisolated(unsafe) private static var written = 0
+
     static func append(_ line: String) {
         if handle == nil, let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             let url = dir.appendingPathComponent("ddlog.txt")
             if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
             handle = try? FileHandle(forWritingTo: url)
             handle?.seekToEndOfFile()
+            written = Int(handle?.offsetInFile ?? 0)
         }
-        handle?.write(Data(line.utf8))
+        guard let handle else { return }
+        let data = Data(line.utf8)
+        written += data.count
+        if written > maxBytes { rotate(keeping: handle) }
+        try? handle.write(contentsOf: data)
+    }
+
+    /// 只留后半段：老日志已经没用了，保住最近的问题现场。
+    private static func rotate(keeping handle: FileHandle) {
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let url = dir.appendingPathComponent("ddlog.txt")
+        guard let all = try? Data(contentsOf: url), all.count > maxBytes / 2 else { return }
+        let tail = all.suffix(maxBytes / 2)
+        try? handle.truncate(atOffset: 0)
+        try? handle.write(contentsOf: tail)
+        try? handle.seekToEndOfFile()
+        written = tail.count
     }
 }
 
