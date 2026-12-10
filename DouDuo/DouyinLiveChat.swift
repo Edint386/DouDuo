@@ -738,14 +738,39 @@ struct DYLiveChatOverlay: View {
         CachedAsyncImage(url: URL(string: b.url)) { phase in
             switch phase {
             case .success(let img):
-                img.resizable().scaledToFit().frame(height: h)
+                // fixedSize：横向空间紧张时 HStack 会压缩子视图，scaledToFit 保比例，
+                // 宽度被挤窄的同时高度也跟着缩，灯牌就比等级牌还小。
+                img.resizable().scaledToFit()
+                    .frame(height: h)
+                    .fixedSize()
             case .failure:
                 Color.clear.frame(width: 0, height: 0)
             case .empty:
                 Color.clear.frame(width: 6, height: h)
             }
         }
+        // 首次拿到图时把真实像素尺寸记一次，用来确认灯牌到底多宽
+        .onAppear {
+            #if DEBUG
+            Self.measureBadgeIfNeeded(b.url, h: h)
+            #endif
+        }
     }
+
+    #if DEBUG
+    /// 记录图片落地后的真实像素宽度，确认灯牌比例（只记一次，不参与布局）
+    private static var measuredBadges = Set<String>()
+    private static func measureBadgeIfNeeded(_ urlString: String, h: CGFloat) {
+        guard !measuredBadges.contains(urlString), measuredBadges.count < 60 else { return }
+        measuredBadges.insert(urlString)
+        guard let u = URL(string: urlString) else { return }
+        Task {
+            let img = await ImageCache.shared.diskCachedAsync(u) ?? ImageCache.shared.memoryCached(u)
+            guard let px = img?.size else { DYLiveModel.log("DDBADGEMISS file=\(u.lastPathComponent)"); return }
+            DYLiveModel.log("DDBADGEMEASURE px=\(Int(px.width))x\(Int(px.height)) shown=\(Int(h)) file=\(u.lastPathComponent.prefix(40))")
+        }
+    }
+    #endif
 
     @ViewBuilder private func row(_ m: DYLiveIMEvent) -> some View {
         switch m.kind {
