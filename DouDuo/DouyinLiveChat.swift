@@ -738,9 +738,20 @@ struct DYLiveChatOverlay: View {
         CachedAsyncImage(url: URL(string: b.url)) { phase in
             switch phase {
             case .success(let img):
-                // 这一版实测没问题：只给高度，宽度由图自身比例决定。
-                // 之前加 fixedSize 反而把理想宽度算成 0，徽章后面空一块。
-                img.resizable().scaledToFit().frame(height: h)
+                // 有粉丝团名：底色右侧本来就是留白，把名字叠上去才是官方那种完整灯牌
+                if !b.clubName.isEmpty {
+                    ZStack(alignment: .leading) {
+                        img.resizable().scaledToFit().frame(height: h)
+                        Text(b.clubName)
+                            .font(.system(size: h * 0.58, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.leading, h * 1.15)
+                    }
+                } else {
+                    img.resizable().scaledToFit().frame(height: h)
+                }
             case .failure:
                 Color.clear.frame(width: 0, height: 0)
             case .empty:

@@ -112,6 +112,9 @@ enum DYGzip {
 struct DYLiveBadge: Equatable, Hashable {
     var url: String
     var aspect: Double
+    /// 粉丝团名称：官方会把它叠在灯牌底色右侧。
+    /// 数据来自 user.fansClub(24).data(1).clubName(1)，不是在灯牌图里。
+    var clubName: String = ""
 
     /// 服务端给的宽高并不可靠：等级牌是 32x16，粉丝团灯牌（fansclub_level_*.png）
     /// 给的是 0x0。所以不再用它推算显示尺寸，一律交给图片自身比例决定。
@@ -207,11 +210,14 @@ enum DYLiveIM {
     static func badges(_ user: DYLivePB.Fields?) -> [DYLiveBadge] {
         guard let user else { return [] }
         let raw = user.subs(21)
+        // 粉丝团名称（官方叠在灯牌底色上）：user.fansClub(24).data(1).clubName(1)
+        let clubName = user.sub(24)?.sub(1)?.string(1) ?? ""
         let out = raw.compactMap { img -> DYLiveBadge? in
             guard let url = imageURL(img) else { return nil }
             let h = Double(img.int(3)), w = Double(img.int(4))
-            // 宽高只在日志里用于诊断；渲染不再依赖它（粉丝团灯牌恒为 0x0）
-            return DYLiveBadge(url: url, aspect: h > 0 && w > 0 ? w / h : 0)
+            // 只有粉丝团灯牌（imageType=7）才带名称
+            let name = (img.int(6) == 7) ? clubName : ""
+            return DYLiveBadge(url: url, aspect: h > 0 && w > 0 ? w / h : 0, clubName: name)
         }
         // 徽章尺寸靠不靠得住只有真机数据能证明：把每张图的 w/h 与算出的比例记一次
         #if DEBUG
@@ -219,6 +225,14 @@ enum DYLiveIM {
             let dims = raw.map { "\($0.int(4))x\($0.int(3))" }.joined(separator: ",")
             let aspects = out.map { String(format: "%.2f", $0.aspect) }.joined(separator: ",")
             // 无尺寸的徽章把 URL 尾段记下来：确认是图取不到，还是服务端本来就没有这张图
+            // 把每个 Image 的所有字段号打出来：找文字层是不是另一张图
+            let shape = raw.map { img in
+                img.keys.sorted().map { k -> String in
+                    if let i = img[k]?.first?.int { return "\(k)=\(i)" }
+                    let n = img[k]?.first?.data?.count ?? 0
+                    return "\(k):b\(n)"
+                }.joined(separator: "+")
+            }.joined(separator: " | ")
             let urls = out.map { b in
                 String(String(b.url.split(separator: "/").last ?? "").prefix(40))
             }.joined(separator: ",")
@@ -226,7 +240,46 @@ enum DYLiveIM {
             let hint = user.keys.sorted().filter { ![3, 21].contains($0) }.prefix(14)
                 .map { "\($0)=\(user.int($0) > 0 ? "\(user.int($0))" : "b\(user[$0]?.first?.data?.count ?? 0)")" }
                 .joined(separator: " ")
-            DYLiveModel.log("DDBADGE n=\(raw.count) dims=\(dims) aspect=\(aspects) urls=\(urls) fields=\(hint)")
+            DYLiveModel.log("DDBADGE n=\(raw.count) dims=\(dims) aspect=\(aspects) urls=\(urls) img=\(shape)")
+            DYLiveModel.log("DDBADGEFIELDS \(hint)")
+            // 完整 URL（只打粉丝团那张），用于直接下载看图的真实内容
+            if let fan = out.first(where: { $0.url.contains("fansclub") }) {
+                DYLiveModel.log("DDBADGEURL \(fan.url)")
+            }
+            // 有粉丝团灯牌时，把 user 里所有能当字符串读出来的字段都打一遍，
+            // 找粉丝团名称（官方是叠在灯牌底色上的那串字）
+            if out.contains(where: { $0.url.contains("fansclub") }) {
+                // 灯牌 Image 里 field 8 是二进制，可能是粉丝团信息（含名称）
+                // field 8 是 {color, ?, 文案}，解出来是无障碍描述，不是粉丝团名
+                for img in raw where (img[6]?.first?.int ?? 0) == 7 {
+                    if let d = img[8]?.first?.data {
+                        let str = String(data: d, encoding: .utf8) ?? "<非utf8>"
+                        DYLiveModel.log("DDBADGE8 len=\(d.count) txt=\(str.prefix(120))")
+                    }
+                    // 把灯牌 Image 里除 1(URL) 外的每个字段都倒出来，找粉丝团名称
+                    for k in img.keys.sorted() where k != 1 {
+                        guard let vals = img[k] else { continue }
+                        for v in vals {
+                            if let i = v.int { DYLiveModel.log("DDBADGEK k=\(k) int=\(i)"); continue }
+                            guard let d = v.data, !d.isEmpty else { continue }
+                            if let str = String(data: d, encoding: .utf8), str.count < 60,
+                               !str.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == "." || $0 == "#" || $0 == ":") }) {
+                                DYLiveModel.log("DDBADGEK k=\(k) txt=\(str)")
+                            } else {
+                                DYLiveModel.log("DDBADGEK k=\(k) bin=\(d.count)")
+                            }
+                        }
+                    }
+                }
+                var hits: [String] = []
+                for k in user.keys.sorted() where k != 21 {
+                    if let d = user[k]?.first?.data, let str = String(data: d, encoding: .utf8),
+                       str.count <= 20, !str.isEmpty, str.allSatisfy({ !$0.isNewline }) {
+                        hits.append("\(k)=\(str)")
+                    }
+                }
+                DYLiveModel.log("DDBADGESTR \(hits.joined(separator: " "))")
+            }
         }
         #endif
         return Array(out.prefix(3))
