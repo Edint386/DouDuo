@@ -720,12 +720,14 @@ struct DYLiveChatOverlay: View {
     /// 灯牌自然横着展开，等级牌自然保持方形。
     @ViewBuilder private func badges(_ m: DYLiveIMEvent) -> some View {
         if !m.badges.isEmpty {
+            // 不给外层固定高度：图片加载后宽度会变，固定高度的行不会重新排版，
+            // 徽章会把后面的昵称和文字挤出气泡，看起来像评论没显示。
             HStack(spacing: 3) {
                 ForEach(m.badges, id: \.self) { b in
                     badge(b)
                 }
             }
-            .frame(height: 17)
+            .fixedSize()
             .accessibilityHidden(true)
         }
     }

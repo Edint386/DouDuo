@@ -3252,15 +3252,30 @@ struct DYAuthorScreen: View {
         liveOpening = true
         liveError = nil
         Task {
-            let room = await DYLiveEnterClient.room(fromAnyID: roomID, fallbackName: u.name, fallbackAvatar: u.avatar)
-            liveOpening = false
-            guard let room else {
+            let found = await DYLiveEnterClient.room(fromAnyID: roomID, fallbackName: u.name, fallbackAvatar: u.avatar)
+            guard let found else {
+                liveOpening = false
                 liveError = "进不去这个直播间，可能已经下播了"
                 return
             }
-            DYLiveModel.log("DDAUTHOR open-live room=\(room.id.suffix(6)) webRid=\(room.webRid.isEmpty ? "-" : "ok")")
-            // 交给主界面的直播频道打开：它自带分页与布局环境，
-            // 直接在主页的覆盖层里塞 DYLiveFeed 会按错误的宽度算画面，右侧留黑边、按钮错位。
+            // 主页给的编号常常不是弹幕页要的网页编号。没有它，视频会切到这个房间、
+            // 弹幕却留在上一个房间。主播之前在直播列表里出现过的话，上面已经补上了；
+            // 否则用登录态查一次（只读查询，不会算作进入直播间）。
+            let room: DYLiveRoom
+            if found.webRid.isEmpty, DYNative.enabled,
+               let anchorSec = found.ownerSec ?? u.secUid as String?,
+               case .success(let webRid) = await DYNative.anchorRoomID(secUID: anchorSec) {
+                room = DYLiveEnterClient.roomBySettingRoomID(webRid, on: found)
+            } else {
+                room = found
+            }
+            liveOpening = false
+            guard !room.webRid.isEmpty else {
+                DYLiveModel.log("DDAUTHOR open-live room=\(room.id.suffix(6)) webRid=- blocked=1")
+                liveError = "暂时拿不到这个直播间的弹幕地址。可以先到直播页刷到这个主播再进，或确认已登录后重试。"
+                return
+            }
+            DYLiveModel.log("DDAUTHOR open-live room=\(room.id.suffix(6)) webRid=ok")
             if let open = openLiveRoom {
                 close()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { open(room) }

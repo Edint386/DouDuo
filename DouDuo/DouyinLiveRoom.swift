@@ -53,6 +53,28 @@ enum DYLiveEnterClient {
     }()
 
     private static var statsCache: [String: (like: Int?, viewers: String?, total: String?)] = [:]
+
+    /// 主播 → 直播间网页编号（弹幕页用的那串）。直播列表里每个房间都同时带着两者，
+    /// 从列表进来时记一笔；之后从用户主页进入同一个主播的直播间，就不用再查接口。
+    /// 只在内存里保留最近 200 个，重启后清空。
+    private static var roomIDsByAnchor: [String: String] = [:]
+    static func rememberRoom(webRid: String, anchorSec: String?) {
+        guard !webRid.isEmpty, let anchorSec, !anchorSec.isEmpty else { return }
+        if roomIDsByAnchor[anchorSec] != webRid {
+            if roomIDsByAnchor.count >= 200 { roomIDsByAnchor.removeAll(keepingCapacity: true) }
+            roomIDsByAnchor[anchorSec] = webRid
+        }
+    }
+    static func knownRoomID(anchorSec: String?) -> String? {
+        guard let anchorSec, !anchorSec.isEmpty else { return nil }
+        return roomIDsByAnchor[anchorSec]
+    }
+    /// 查到后立刻记下，主页这条路径下次就不用再查
+    static func resolvedRoom(webRid: String, anchorSec: String?) -> Bool {
+        guard !webRid.isEmpty else { return false }
+        rememberRoom(webRid: webRid, anchorSec: anchorSec)
+        return true
+    }
     /// 进房接口说已经下播的房间（推荐列表是早先拉的，划到时主播可能已经下播）
     private static var endedRooms = Set<String>()
     static func isEnded(webRid: String) -> Bool { !webRid.isEmpty && endedRooms.contains(webRid) }
@@ -82,36 +104,59 @@ enum DYLiveEnterClient {
         await enter(webRid: nil, roomID: roomID)
     }
 
-    /// 主页 / 搜索这类只有一串 id 的入口：先当作 web_rid 试，失败再按 room_id 试。
+    /// 主页这类入口只有一串编号。它常常不是弹幕页要的网页编号，直接用会让视频切过去、
+    /// 弹幕却留在上一个房间。所以这里分三步：
+    ///   1. 这串编号本身能换到直播间 → 看它是不是网页编号
+    ///   2. 换到的房间知道主播是谁，而主播的网页编号之前记过 → 用记下的
+    ///   3. 都没有 → 交给调用方用登录态去查（见 resolveMissingRoomID）
     static func room(fromAnyID id: String, fallbackName: String = "", fallbackAvatar: String? = nil) async -> DYLiveRoom? {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != "0" else { return nil }
         if let s = await streams(webRid: trimmed) {
-            return make(s, fallbackID: trimmed, name: fallbackName, avatar: fallbackAvatar)
+            return make(s, fallbackID: trimmed, name: fallbackName, avatar: fallbackAvatar, usedAsWebRid: true)
         }
-        // web_rid 那条路已经明确说「已下播」就不用再拿 room_id 试了
-        if !isEnded(webRid: trimmed), let s = await streams(roomID: trimmed) {
-            return make(s, fallbackID: trimmed, name: fallbackName, avatar: fallbackAvatar)
+        if isEnded(webRid: trimmed) { return nil }
+        if let s = await streams(roomID: trimmed) {
+            return make(s, fallbackID: trimmed, name: fallbackName, avatar: fallbackAvatar, usedAsWebRid: false)
         }
         return nil
     }
 
+    /// 查到了网页编号之后，把它装到已经解析好的房间上（DYLiveRoom 的 webRid 是只读的，所以重建一个）
+    static func roomBySettingRoomID(_ webRid: String, on room: DYLiveRoom) -> DYLiveRoom {
+        let fixed = DYLiveRoom(id: room.id, webRid: webRid, title: room.title, owner: room.owner,
+                               avatar: room.avatar, cover: room.cover, viewers: room.viewers,
+                               hls: room.hls, flv: room.flv, portrait: room.portrait, def: room.def,
+                               ownerSec: room.ownerSec, ownerUID: room.ownerUID, ownerFollow: room.ownerFollow)
+        rememberRoom(webRid: webRid, anchorSec: fixed.ownerSec)
+        return fixed
+    }
+
     private static func make(_ s: DYLiveEnterStreams, fallbackID: String,
-                             name: String, avatar: String?) -> DYLiveRoom {
-        DYLiveRoom(id: s.id.isEmpty ? fallbackID : s.id,
-                   webRid: s.webRid ?? "",
-                   title: "",
-                   owner: s.ownerName ?? name,
-                   avatar: s.ownerAvatar ?? avatar,
-                   cover: nil,
-                   viewers: s.viewers ?? "",
-                   hls: s.hls,
-                   flv: s.flv,
-                   portrait: s.portrait ?? true,
-                   def: s.def,
-                   ownerSec: s.ownerSec,
-                   ownerUID: s.ownerUID,
-                   ownerFollow: nil)
+                             name: String, avatar: String?, usedAsWebRid: Bool) -> DYLiveRoom {
+        // 网页编号的来源，按可靠程度排：
+        //   ① 传进来的这串本来就是网页编号（列表、搜索都是这样）
+        //   ② 进房回包里带的
+        //   ③ 这个主播之前从列表进来时记下的
+        let fromCache = knownRoomID(anchorSec: s.ownerSec)
+        let webRid = usedAsWebRid ? fallbackID : (s.webRid ?? fromCache ?? "")
+        let room = DYLiveRoom(id: s.id.isEmpty ? fallbackID : s.id,
+                              webRid: webRid,
+                              title: "",
+                              owner: s.ownerName ?? name,
+                              avatar: s.ownerAvatar ?? avatar,
+                              cover: nil,
+                              viewers: s.viewers ?? "",
+                              hls: s.hls,
+                              flv: s.flv,
+                              portrait: s.portrait ?? true,
+                              def: s.def,
+                              ownerSec: s.ownerSec,
+                              ownerUID: s.ownerUID,
+                              ownerFollow: nil)
+        // 网页编号一旦确定就记下来，下次从主页进同一个主播可以直接用
+        if !webRid.isEmpty { rememberRoom(webRid: webRid, anchorSec: room.ownerSec) }
+        return room
     }
 
     private static func enter(webRid: String?, roomID: String?) async -> DYLiveEnterStreams? {
@@ -1317,6 +1362,9 @@ final class DYLiveModel: ObservableObject {
         entered = true
         clean = false
         fetchedAt = Date()
+        // 从列表进来时房间信息是全的：记下「这个主播的直播间网页编号」，
+        // 以后从用户主页进同一个主播的直播间，弹幕页就能直接用
+        DYLiveEnterClient.rememberRoom(webRid: room.webRid, anchorSec: room.ownerSec)
         if let h = DYFeedLiveWarm.shared.takeEntering(room.id) {
             warm = WarmSlot(roomID: room.id, source: h.source, controller: h.controller, view: h.view,
                             startedAt: CACurrentMediaTime(), preview: false)

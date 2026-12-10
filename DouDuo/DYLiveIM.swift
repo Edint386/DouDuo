@@ -235,6 +235,9 @@ enum DYLiveIM {
 
     static func badges(_ user: DYLivePB.Fields?) -> [DYLiveBadge] {
         guard let user else { return [] }
+        #if DEBUG
+        Self.probeUser(user)
+        #endif
         let fresh = user.subs(61)
         let images = fresh.isEmpty ? user.subs(21) : fresh
         var club = ""
@@ -252,6 +255,34 @@ enum DYLiveIM {
         }
         return out
     }
+
+    #if DEBUG
+    /// 临时诊断：记录“还没见过的徽章组合”。同一组合只记一次，避免刷屏。
+    /// 用来和普通用户（1 / 7 / 51 / 59）对比，找出星守护之类的身份字段。
+    private static var probedBadgeSets = Set<String>()
+
+    static func probeUser(_ user: DYLivePB.Fields) {
+        let types = user.subs(61).map { String($0.int(6)) }.sorted().joined(separator: ",")
+        let legacy = user.subs(21).map { String($0.int(6)) }.sorted().joined(separator: ",")
+        let key = types + "|" + legacy
+        guard probedBadgeSets.insert(key).inserted, probedBadgeSets.count <= 40 else { return }
+        var names: [String] = []
+        for list in [user.subs(61), user.subs(21)] {
+            for img in list {
+                let file = String((img.string(1).split(separator: "/").last ?? "").prefix(46))
+                if !names.contains(file) { names.append(file) }
+            }
+        }
+        // 用户身上其它数字字段：星守护如果是单独的身份标记，多半是这里多出来的一个非 0 值
+        var scalars: [String] = []
+        for k in user.keys.sorted() where ![1, 2, 3, 9, 10, 11, 21, 61].contains(k) {
+            let v = user.int(k)
+            if v > 0 && v < 100000 { scalars.append("\(k)=\(v)") }
+        }
+        let extra = user.keys.sorted().filter { ![1,2,3,4,5,6,9,10,11,12,21,22,23,24,32,38,46,54,55,61,63,64,65,66,67,68,69,70,73,78,1028].contains($0) }
+        DYLiveModel.log("DDUSER types61=[\(types)] types21=[\(legacy)] scalars=\(scalars.joined(separator: " ")) other=\(extra.map(String.init).joined(separator: ",")) imgs=\(names.joined(separator: ","))")
+    }
+    #endif
 
     /// 粉丝团名称清洗：去掉控制字符与替换符，过长截断。
     /// 服务端偶尔给到空/脏数据，直接显示会撑宽灯牌但看不到字。
