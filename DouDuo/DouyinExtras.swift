@@ -685,7 +685,16 @@ extension DouyinBridge {
     const umap = u => u ? ({ name: u.nickname || '', avatar: first(u.avatar_larger) || first(u.avatar_thumb), signature: u.signature || '',
       secUid: u.sec_uid || '', uid: u.uid ? String(u.uid) : '', followers: u.follower_count || u.mplatform_followers_count || 0, following: u.following_count || 0,
       likes: u.total_favorited || 0, works: u.aweme_count || 0, ip: u.ip_location || null,
-      liveRoomID: u.room_id_str || (u.room_id ? String(u.room_id) : ''),
+      liveRoomID: (() => {
+        // 用户对象里直播字段分两套：room_id 是开播会话号，web_rid 才是直播间页 URL 用的那串。
+        // room_data 是个 JSON 字符串，里面带 web_rid，优先取它。
+        const rd = u.room_data || u.room_data_str;
+        if (typeof rd === 'string' && rd) {
+          try { const o = JSON.parse(rd); const w = o.web_rid || (o.owner && o.owner.web_rid); if (w) return String(w); } catch (e) {}
+        }
+        if (u.web_rid) return String(u.web_rid);
+        return u.room_id_str || (u.room_id ? String(u.room_id) : '');
+      })(),
       cover: coverOf(u.cover_url) || coverOf(u.white_cover_url) }) : null;
     """#
 

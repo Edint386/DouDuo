@@ -56,6 +56,7 @@ enum DYLiveEnterClient {
     /// 进房接口说已经下播的房间（推荐列表是早先拉的，划到时主播可能已经下播）
     private static var endedRooms = Set<String>()
     static func isEnded(webRid: String) -> Bool { !webRid.isEmpty && endedRooms.contains(webRid) }
+    static func markEnded(_ id: String) { if !id.isEmpty { endedRooms.insert(id) } }
     static func cachedStats(webRid: String) -> (like: Int?, viewers: String?, total: String?)? { statsCache[webRid] }
     static func stats(webRid: String) async -> (like: Int?, viewers: String?, total: String?)? {
         if let c = statsCache[webRid] { return c }
@@ -72,28 +73,45 @@ enum DYLiveEnterClient {
 
     /// 搜索用户结果只给数字 room_id：先换出线路和 owner.web_rid，拼成直播间再进房。
     static func room(fromRoomID roomID: String, fallbackName: String = "", fallbackAvatar: String? = nil) async -> DYLiveRoom? {
-        guard let s = await streams(roomID: roomID) else { return nil }
-        let webRid = s.webRid ?? ""
-        return DYLiveRoom(id: s.id.isEmpty ? roomID : s.id,
-                          webRid: webRid,
-                          title: "",
-                          owner: s.ownerName ?? fallbackName,
-                          avatar: s.ownerAvatar ?? fallbackAvatar,
-                          cover: nil,
-                          viewers: s.viewers ?? "",
-                          hls: s.hls,
-                          flv: s.flv,
-                          portrait: s.portrait ?? true,
-                          def: s.def,
-                          ownerSec: s.ownerSec,
-                          ownerUID: s.ownerUID,
-                          ownerFollow: nil)
+        await room(fromAnyID: roomID, fallbackName: fallbackName, fallbackAvatar: fallbackAvatar)
     }
 
-    /// 只知道数字房间 id 时用（搜索用户结果只回 room_id，没有 web_rid）。
-    /// 进房接口同时认 `web_rid` 和 `room_id`，回包里会带 owner.web_rid，拿到后弹幕页才能连上。
+    /// 只知道数字房间 id 时用（进房接口的 web_rid 与它不同，实测直接把 room_id 当 web_rid 会回空包）。
+    /// 这里两种参数都带上，接口认哪个就用哪个；回包里会带 owner.web_rid，拿到后弹幕页才能连上。
     static func streams(roomID: String) async -> DYLiveEnterStreams? {
         await enter(webRid: nil, roomID: roomID)
+    }
+
+    /// 主页 / 搜索这类只有一串 id 的入口：先当作 web_rid 试，失败再按 room_id 试。
+    static func room(fromAnyID id: String, fallbackName: String = "", fallbackAvatar: String? = nil) async -> DYLiveRoom? {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "0" else { return nil }
+        if let s = await streams(webRid: trimmed) {
+            return make(s, fallbackID: trimmed, name: fallbackName, avatar: fallbackAvatar)
+        }
+        // web_rid 那条路已经明确说「已下播」就不用再拿 room_id 试了
+        if !isEnded(webRid: trimmed), let s = await streams(roomID: trimmed) {
+            return make(s, fallbackID: trimmed, name: fallbackName, avatar: fallbackAvatar)
+        }
+        return nil
+    }
+
+    private static func make(_ s: DYLiveEnterStreams, fallbackID: String,
+                             name: String, avatar: String?) -> DYLiveRoom {
+        DYLiveRoom(id: s.id.isEmpty ? fallbackID : s.id,
+                   webRid: s.webRid ?? "",
+                   title: "",
+                   owner: s.ownerName ?? name,
+                   avatar: s.ownerAvatar ?? avatar,
+                   cover: nil,
+                   viewers: s.viewers ?? "",
+                   hls: s.hls,
+                   flv: s.flv,
+                   portrait: s.portrait ?? true,
+                   def: s.def,
+                   ownerSec: s.ownerSec,
+                   ownerUID: s.ownerUID,
+                   ownerFollow: nil)
     }
 
     private static func enter(webRid: String?, roomID: String?) async -> DYLiveEnterStreams? {
@@ -120,7 +138,8 @@ enum DYLiveEnterClient {
             let http = (resp as? HTTPURLResponse)?.statusCode ?? -1
             if let s = DYLiveEnterStreams.parse(data) { return s }
             let status = DYLiveEnterStreams.roomStatus(data)
-            if status == 4 { endedRooms.insert(webRid ?? roomID ?? "") }
+            // 记下用来查询的那串 id：调用方据此区分「已下播」与「解析失败」
+            if status == 4 { markEnded(webRid ?? roomID ?? "") }
             DYLiveModel.log("DDLIVE_H264 why=enter-miss http=\(http) bytes=\(data.count) attempt=\(attempt) status=\(status.map(String.init) ?? "-")")
             // 空包多半是这个 ttwid 被限了：换一个再试一次；有内容但不是在播的房间就不用再试
             if !data.isEmpty { return nil }

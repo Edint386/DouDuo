@@ -113,16 +113,14 @@ struct DYLiveBadge: Equatable, Hashable {
     var url: String
     var aspect: Double
 
-    /// 粉丝灯牌是横向长条（官方图约 3:1），等级 / 管理牌接近方形。
-    /// 服务端 Image 里没有类型字段，只能按宽高比区分。
-    var isFansBadge: Bool { aspect >= 2 }
+    /// 粉丝灯牌是横向长条，等级 / 管理牌接近方形。
+    /// 服务端 Image 里没有类型字段；宽高比并不稳定（官方图标自带内边距，实测有被压到 2 以下），
+    /// 所以不再靠它区分，统一按 20pt 高排，灯牌的横向长条自然就宽出来了。
+    var displayHeight: Double { 20 }
 
-    /// 灯牌里带文字，和等级牌一样压成 16pt 会糊成一片，单独抬高。
-    var displayHeight: Double { isFansBadge ? 20 : 16 }
-
-    /// 灯牌比等级牌宽得多，上限也放宽一档，否则长昵称会被挤断。
+    /// 宽度按自身比例展开；上限放宽到 6，长灯牌才不会被截断。
     var displayWidth: Double {
-        displayHeight * min(max(aspect, 0.5), isFansBadge ? 6 : 4)
+        displayHeight * min(max(aspect, 0.5), 6)
     }
 }
 
