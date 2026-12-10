@@ -738,11 +738,9 @@ struct DYLiveChatOverlay: View {
         CachedAsyncImage(url: URL(string: b.url)) { phase in
             switch phase {
             case .success(let img):
-                // fixedSize：横向空间紧张时 HStack 会压缩子视图，scaledToFit 保比例，
-                // 宽度被挤窄的同时高度也跟着缩，灯牌就比等级牌还小。
-                img.resizable().scaledToFit()
-                    .frame(height: h)
-                    .fixedSize()
+                // 这一版实测没问题：只给高度，宽度由图自身比例决定。
+                // 之前加 fixedSize 反而把理想宽度算成 0，徽章后面空一块。
+                img.resizable().scaledToFit().frame(height: h)
             case .failure:
                 Color.clear.frame(width: 0, height: 0)
             case .empty:
