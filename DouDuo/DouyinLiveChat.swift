@@ -718,14 +718,14 @@ struct DYLiveChatOverlay: View {
                 ForEach(m.badges, id: \.self) { b in
                     CachedAsyncImage(url: URL(string: b.url)) { img in
                         img.resizable().scaledToFit()
-                            .frame(height: 20)
-                            .frame(maxWidth: 120)
+                            .frame(height: 22)
+                            .frame(maxWidth: 140)
                     } placeholder: {
-                        Color.clear.frame(width: 12, height: 20)
+                        Color.clear.frame(width: 14, height: 22)
                     }
                 }
             }
-            .frame(height: 20)
+            .frame(height: 22)
             .accessibilityHidden(true)
         }
     }

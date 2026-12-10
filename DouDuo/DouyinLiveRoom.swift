@@ -2836,7 +2836,13 @@ private struct DYLiveRoomPage: View {
         GeometryReader { geo in
             let video = livePane(videoPane, fallback: geo.size)
             let interaction = livePane(interactionPane, fallback: geo.size)
-            let isLandscape = orientation.landscape || geo.size.width > geo.size.height
+            // 真横屏才走飞过式弹幕。折叠机展开内屏是接近正方形的宽屏，
+            // 只看「宽 > 高」或方向锁会把它也算成横屏，左下角评论列随之被隐藏，
+            // 看起来就是「内屏不显示发言」。折叠机展开后（宽屏且接近方形）一律按非横屏处理：
+            // 内屏是多窗口模式，系统会拒绝程序化旋转（DDLIVE_ROTATE fail），
+            // 方向锁不可信，只能以实际尺寸判断。iPad 等本来就宽的机型保持原逻辑。
+            let duoWide = DYDuoMetrics.isDuoHardware && geo.size.width > geo.size.height
+            let isLandscape = !duoWide && (orientation.landscape || geo.size.width > geo.size.height)
             let chromeDimmed = chromeHidden && isLandscape && model.entered && !model.clean
             let topInset = DYLiveLayoutToggle.returnTopInset(paneMinY: interaction.minY, compact: hSize == .compact,
                                                              statusHidden: model.entered,
