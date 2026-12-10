@@ -3128,6 +3128,8 @@ struct DYAuthorScreen: View {
     /// 刚刚看过的作品 ID；不传就取打开主页那一刻正在播的视频（只有它确实是这个作者的作品才会标出来）
     var focusAwemeID: String? = nil
     @Environment(\.dismiss) private var dismiss
+    /// 主页「直播中」头像：交给外层直播频道打开，别在这里自己起播放页
+    @Environment(\.dyOpenLiveRoom) private var openLiveRoom
     @State private var recentID: String?
     @State private var user: DYUser?
     @State private var err: String?
@@ -3146,9 +3148,6 @@ struct DYAuthorScreen: View {
     @State private var blockBusy = false
     @State private var confirmBlock = false
     @State private var player: DYAuthorPlay?
-    /// 主页头像点进直播间：再叠一层，不依赖外层谁创建的
-    @State private var liveRoom: DYLiveRoom?
-    @StateObject private var liveModel = DYLiveModel()
     @State private var liveOpening = false
     @State private var liveError: String?
 
@@ -3215,12 +3214,6 @@ struct DYAuthorScreen: View {
         } message: {
             Text(blocked ? "解除拉黑后，对方可以搜索到你，可以给你发私信" : "拉黑后，对方将无法搜索到你，也不能给你发私信")
         }
-        .fullScreenCover(item: $liveRoom) { room in
-            NavigationStack {
-                DYLiveFeed(bridge: bridge, model: liveModel, onWeb: onWeb)
-                    .onAppear { liveModel.open(room) }
-            }
-        }
         .fullScreenCover(item: $player, onDismiss: {
             onWorkPresentationChange?(false)
             // 从主页点开作品看完回来：「刚刚看过」换成最后停留的那条
@@ -3259,14 +3252,21 @@ struct DYAuthorScreen: View {
         liveOpening = true
         liveError = nil
         Task {
-            let room = await DYLiveEnterClient.room(fromRoomID: roomID, fallbackName: u.name, fallbackAvatar: u.avatar)
+            let room = await DYLiveEnterClient.room(fromAnyID: roomID, fallbackName: u.name, fallbackAvatar: u.avatar)
             liveOpening = false
             guard let room else {
-                liveError = "这个直播间已经下播了"
+                liveError = "进不去这个直播间，可能已经下播了"
                 return
             }
             DYLiveModel.log("DDAUTHOR open-live room=\(room.id.suffix(6)) webRid=\(room.webRid.isEmpty ? "-" : "ok")")
-            liveRoom = room
+            // 交给主界面的直播频道打开：它自带分页与布局环境，
+            // 直接在主页的覆盖层里塞 DYLiveFeed 会按错误的宽度算画面，右侧留黑边、按钮错位。
+            if let open = openLiveRoom {
+                close()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { open(room) }
+            } else {
+                liveError = "当前入口打不开直播间，请从直播页进入"
+            }
         }
     }
 

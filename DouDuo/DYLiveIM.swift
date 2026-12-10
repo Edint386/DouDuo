@@ -212,11 +212,21 @@ enum DYLiveIM {
     /// 用户的徽章（field 21，repeated Image；图里 3 高 4 宽）。最多 3 个，跟官方一样排在昵称前
     static func badges(_ user: DYLivePB.Fields?) -> [DYLiveBadge] {
         guard let user else { return [] }
-        return Array(user.subs(21).compactMap { img -> DYLiveBadge? in
+        let raw = user.subs(21)
+        let out = raw.compactMap { img -> DYLiveBadge? in
             guard let url = imageURL(img) else { return nil }
             let h = Double(img.int(3)), w = Double(img.int(4))
             return DYLiveBadge(url: url, aspect: h > 0 && w > 0 ? w / h : 1)
-        }.prefix(3))
+        }
+        // 徽章尺寸靠不靠得住只有真机数据能证明：把每张图的 w/h 与算出的比例记一次
+        #if DEBUG
+        if !raw.isEmpty {
+            let dims = raw.map { "\($0.int(4))x\($0.int(3))" }.joined(separator: ",")
+            let aspects = out.map { String(format: "%.2f", $0.aspect) }.joined(separator: ",")
+            DYLiveModel.log("DDBADGE n=\(raw.count) dims=\(dims) aspect=\(aspects)")
+        }
+        #endif
+        return Array(out.prefix(3))
     }
 
     static func nickname(_ user: DYLivePB.Fields?) -> String { user?.string(3) ?? "" }

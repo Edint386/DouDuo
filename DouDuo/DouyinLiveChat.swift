@@ -707,14 +707,22 @@ struct DYLiveChatOverlay: View {
         m.user.isEmpty ? Text("") : Text(m.user + (m.kind == .chat || m.kind == .emoji ? "：" : " ")).foregroundStyle(Self.nameColor)
     }
 
-    /// 昵称前的徽章（等级 / 粉丝团 / 管理），官方下发的图片，按宽高比排好；
-    /// 灯牌里带字，比等级牌高一些才看得清。
+    /// 昵称前的徽章（等级 / 粉丝团 / 管理），官方下发的图片。
+    /// 不按服务端给的宽度算：那对字段并不可靠（实测拿不到时退化成 1:1，
+    /// 横向的灯牌会被压成正方形，看起来就是「缩得很小」）。
+    /// 改成只给一个上限盒子，让 scaledToFit 自己按图片真实比例收，
+    /// 灯牌自然横着展开，等级牌自然保持方形。
     @ViewBuilder private func badges(_ m: DYLiveIMEvent) -> some View {
         if !m.badges.isEmpty {
             HStack(spacing: 3) {
                 ForEach(m.badges, id: \.self) { b in
-                    CachedAsyncImage(url: URL(string: b.url)) { $0.resizable().scaledToFit() } placeholder: { Color.clear }
-                        .frame(width: b.displayWidth, height: b.displayHeight)
+                    CachedAsyncImage(url: URL(string: b.url)) { img in
+                        img.resizable().scaledToFit()
+                            .frame(height: 20)
+                            .frame(maxWidth: 120)
+                    } placeholder: {
+                        Color.clear.frame(width: 12, height: 20)
+                    }
                 }
             }
             .frame(height: 20)
