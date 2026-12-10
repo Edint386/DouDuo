@@ -108,16 +108,12 @@ enum DYGzip {
 
 // MARK: - 消息
 
-/// 用户名前的小徽章（等级 / 粉丝团 / 管理等，官方下发的就是图片）。aspect = 宽 / 高
+/// 用户名前的小徽章（荣誉等级 / 粉丝团 / 管理等），官方下发的图片。
 struct DYLiveBadge: Equatable, Hashable {
     var url: String
-    var aspect: Double
-    /// 粉丝团名称：官方会把它叠在灯牌底色右侧。
-    /// 数据来自 user.fansClub(24).data(1).clubName(1)，不是在灯牌图里。
+    /// 仅粉丝团徽章（imageType 51）有值，画在徽章右侧
     var clubName: String = ""
-
-    /// 服务端给的宽高并不可靠：等级牌是 32x16，粉丝团灯牌（fansclub_level_*.png）
-    /// 给的是 0x0。所以不再用它推算显示尺寸，一律交给图片自身比例决定。
+    /// 与 15pt 文字同一行高
     var displayHeight: Double { 17 }
 }
 
@@ -206,83 +202,66 @@ enum DYLiveIM {
         }
     }
 
-    /// 用户的徽章（field 21，repeated Image；图里 3 高 4 宽）。最多 3 个，跟官方一样排在昵称前
+    /// 用户名前的徽章。抖音同时下发新旧两个列表：field 21 是旧列表，
+    /// field 61 是新列表（官方网页在用）。有 61 就只用 61。
+    ///
+    /// imageType 含义（真机实测）：
+    ///   1  = 荣誉等级牌（96x48）
+    ///   51 = 粉丝团徽章（60x48，圆牌 + 等级数字）
+    ///   7  = 粉丝团底条（150x48，半透明长条，给文字留位的底图）
+    /// 7 和 51 是同一个粉丝团等级同时下发的两种图，只显示 51，否则每个
+    /// 粉丝团成员前面都会多出一条透明黄色长条。
+    static let fanBadgeType: UInt64 = 51
+    static let fanStripType: UInt64 = 7
+    static let maxBadges = 3
+
+    /// 粉丝团名称缓存：主播 id → 名称。来源是 FansclubMessage 的加入文案
+    /// （“恭喜 xx 成为第 N 名<粉丝团名>成员”），普通弹幕消息里不带名称。
+    private static var clubNames: [String: String] = [:]
+
+    /// 从加入文案里取出粉丝团名：「…成为第123名南一枪成员」→「南一枪」
+    static func clubName(fromJoinText text: String) -> String? {
+        guard let open = text.range(of: "成为第"), let close = text.range(of: "名", range: open.upperBound..<text.endIndex) else { return nil }
+        let afterCount = close.upperBound
+        guard let tail = text.range(of: "成员", range: afterCount..<text.endIndex) else { return nil }
+        let name = String(text[afterCount..<tail.lowerBound])
+        return name.isEmpty ? nil : name
+    }
+
+    static func rememberClub(name: String, anchor: String) {
+        guard !anchor.isEmpty, let name = clubName(fromJoinText: name) else { return }
+        if clubNames[anchor] != name { clubNames[anchor] = name }
+    }
+
     static func badges(_ user: DYLivePB.Fields?) -> [DYLiveBadge] {
         guard let user else { return [] }
-        let raw = user.subs(21)
-        // 粉丝团名称（官方叠在灯牌底色上）：user.fansClub(24).data(1).clubName(1)
-        let clubName = user.sub(24)?.sub(1)?.string(1) ?? ""
-        let out = raw.compactMap { img -> DYLiveBadge? in
-            guard let url = imageURL(img) else { return nil }
-            let h = Double(img.int(3)), w = Double(img.int(4))
-            // 只有粉丝团灯牌（imageType=7）才带名称
-            let name = (img.int(6) == 7) ? clubName : ""
-            return DYLiveBadge(url: url, aspect: h > 0 && w > 0 ? w / h : 0, clubName: name)
+        let fresh = user.subs(61)
+        let images = fresh.isEmpty ? user.subs(21) : fresh
+        var club = ""
+        if let data = user.sub(24)?.sub(1) {
+            club = data.string(1)
+            if club.isEmpty { club = clubNames[String(data.int(6))] ?? "" }
         }
-        // 徽章尺寸靠不靠得住只有真机数据能证明：把每张图的 w/h 与算出的比例记一次
-        #if DEBUG
-        if !raw.isEmpty {
-            let dims = raw.map { "\($0.int(4))x\($0.int(3))" }.joined(separator: ",")
-            let aspects = out.map { String(format: "%.2f", $0.aspect) }.joined(separator: ",")
-            // 无尺寸的徽章把 URL 尾段记下来：确认是图取不到，还是服务端本来就没有这张图
-            // 把每个 Image 的所有字段号打出来：找文字层是不是另一张图
-            let shape = raw.map { img in
-                img.keys.sorted().map { k -> String in
-                    if let i = img[k]?.first?.int { return "\(k)=\(i)" }
-                    let n = img[k]?.first?.data?.count ?? 0
-                    return "\(k):b\(n)"
-                }.joined(separator: "+")
-            }.joined(separator: " | ")
-            let urls = out.map { b in
-                String(String(b.url.split(separator: "/").last ?? "").prefix(40))
-            }.joined(separator: ",")
-            // 同时把 user 里除徽章外可能放会员标识的字段号打出来，用真机数据定位星守护
-            let hint = user.keys.sorted().filter { ![3, 21].contains($0) }.prefix(14)
-                .map { "\($0)=\(user.int($0) > 0 ? "\(user.int($0))" : "b\(user[$0]?.first?.data?.count ?? 0)")" }
-                .joined(separator: " ")
-            DYLiveModel.log("DDBADGE n=\(raw.count) dims=\(dims) aspect=\(aspects) urls=\(urls) img=\(shape)")
-            DYLiveModel.log("DDBADGEFIELDS \(hint)")
-            // 完整 URL（只打粉丝团那张），用于直接下载看图的真实内容
-            if let fan = out.first(where: { $0.url.contains("fansclub") }) {
-                DYLiveModel.log("DDBADGEURL \(fan.url)")
-            }
-            // 有粉丝团灯牌时，把 user 里所有能当字符串读出来的字段都打一遍，
-            // 找粉丝团名称（官方是叠在灯牌底色上的那串字）
-            if out.contains(where: { $0.url.contains("fansclub") }) {
-                // 灯牌 Image 里 field 8 是二进制，可能是粉丝团信息（含名称）
-                // field 8 是 {color, ?, 文案}，解出来是无障碍描述，不是粉丝团名
-                for img in raw where (img[6]?.first?.int ?? 0) == 7 {
-                    if let d = img[8]?.first?.data {
-                        let str = String(data: d, encoding: .utf8) ?? "<非utf8>"
-                        DYLiveModel.log("DDBADGE8 len=\(d.count) txt=\(str.prefix(120))")
-                    }
-                    // 把灯牌 Image 里除 1(URL) 外的每个字段都倒出来，找粉丝团名称
-                    for k in img.keys.sorted() where k != 1 {
-                        guard let vals = img[k] else { continue }
-                        for v in vals {
-                            if let i = v.int { DYLiveModel.log("DDBADGEK k=\(k) int=\(i)"); continue }
-                            guard let d = v.data, !d.isEmpty else { continue }
-                            if let str = String(data: d, encoding: .utf8), str.count < 60,
-                               !str.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == "." || $0 == "#" || $0 == ":") }) {
-                                DYLiveModel.log("DDBADGEK k=\(k) txt=\(str)")
-                            } else {
-                                DYLiveModel.log("DDBADGEK k=\(k) bin=\(d.count)")
-                            }
-                        }
-                    }
-                }
-                var hits: [String] = []
-                for k in user.keys.sorted() where k != 21 {
-                    if let d = user[k]?.first?.data, let str = String(data: d, encoding: .utf8),
-                       str.count <= 20, !str.isEmpty, str.allSatisfy({ !$0.isNewline }) {
-                        hits.append("\(k)=\(str)")
-                    }
-                }
-                DYLiveModel.log("DDBADGESTR \(hits.joined(separator: " "))")
-            }
+        let clubName = cleanClubName(club)
+        var out: [DYLiveBadge] = []
+        for img in images {
+            guard let url = imageURL(img) else { continue }
+            if img.int(6) == fanStripType { continue }
+            out.append(DYLiveBadge(url: url, clubName: img.int(6) == fanBadgeType ? clubName : ""))
+            if out.count >= maxBadges { break }
         }
-        #endif
-        return Array(out.prefix(3))
+        return out
+    }
+
+    /// 粉丝团名称清洗：去掉控制字符与替换符，过长截断。
+    /// 服务端偶尔给到空/脏数据，直接显示会撑宽灯牌但看不到字。
+    static func cleanClubName(_ raw: String) -> String {
+        let cleaned = raw.unicodeScalars
+            .filter { $0.properties.generalCategory != .control && $0.value != 0xFFFD }
+            .map(String.init)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.prefix(12))
     }
 
     static func nickname(_ user: DYLivePB.Fields?) -> String { user?.string(3) ?? "" }
@@ -316,6 +295,17 @@ enum DYLiveIM {
             return DYLiveIMEvent(id: key, kind: .gift, user: nickname(user), text: "送出了 \(name.isEmpty ? "礼物" : name)",
                                  image: imageURL(gift?.sub(1)) ?? imageURL(gift?.sub(21)), giftName: name, count: count,
                                  badges: badges(user))
+        case "WebcastFansclubMessage":
+            // 加入粉丝团的系统提示。文案里带粉丝团名，主播 id 在 user.fansClub.data.anchorId，
+            // 两者记下来，之后普通弹幕的粉丝团徽章就能显示名称。
+            let content = p.string(3)
+            if let data = p.sub(4)?.sub(24)?.sub(1) {
+                rememberClub(name: content, anchor: String(data.int(6)))
+            }
+            let user = nickname(p.sub(4))
+            guard !user.isEmpty, !content.isEmpty else { return nil }
+            return DYLiveIMEvent(id: id, kind: .social, user: "", text: content)
+
         case "WebcastMemberMessage":
             let user = nickname(p.sub(2))
             guard !user.isEmpty else { return nil }
@@ -417,7 +407,7 @@ enum DYLiveIMTests {
         let (events, methods, stats) = DYLiveIM.events(fromFrame: response, kind: "fetch")
         check(methods.count == 10, "10 条消息都认出类型")
         check(events.map(\.kind) == [.chat, .gift, .member, .like, .social, .emoji, .ended, .like], "各类消息都解出来，不认识的跳过")
-        check(events.first?.badges == [DYLiveBadge(url: "https://example.invalid/lv37.png", aspect: 2)], "弹幕带上用户徽章（宽高比）")
+        check(events.first?.badges == [DYLiveBadge(url: "https://example.invalid/lv37.png")], "弹幕带上用户徽章（宽高比）")
         check(stats.likeTotal == 10473, "本场点赞总数")
         check(stats.online == 100, "在线人数")
         check(stats.topViewers == ["https://example.invalid/a.jpg", "https://example.invalid/b.jpg"], "前几名观众头像")
@@ -453,6 +443,36 @@ enum DYLiveIMTests {
         let (list, ticker) = DYLiveIM.split(events)
         check(!list.contains { $0.kind == .member || $0.kind == .like }, "进场 / 点赞不进聊天列表")
         check(ticker?.kind == .like && ticker?.user == "己", "滚动提示用最新一条进场 / 点赞")
+        // 徽章：有新列表（61）就只用它；粉丝团底条（type 7）不显示，名称跟在粉丝团徽章（type 51）上
+        func badgeImage(_ type: UInt64, _ name: String) -> Data {
+            f(1, "https://example.invalid/\(name)") + f(6, type)
+        }
+        let grade = badgeImage(1, "grade.png")
+        let strip = badgeImage(7, "fansclub_level_v6_3.png")
+        let fanBadge = badgeImage(51, "fansclub_new_advanced_badge_3.png")
+        let anchor: UInt64 = 4212941561308924
+        let fanData = f(2, UInt64(3)) + f(3, UInt64(1)) + f(6, anchor)
+
+        // 只有旧列表（21）时照常显示
+        let legacy = DYLiveIM.badges(DYLivePB.decode(user(1, "甲", badge: "https://example.invalid/old.png")))
+        check(legacy.map(\.url) == ["https://example.invalid/old.png"], "只有旧徽章列表时照常显示")
+
+        // 新列表里底条和徽章同时下发：只留徽章，不再出现透明黄色长条
+        let both = DYLivePB.decode(f(3, "乙")
+            + f(21, badgeImage(7, "legacy-strip.png"))
+            + f(61, strip) + f(61, fanBadge) + f(61, grade)
+            + f(24, f(1, fanData)))
+        let shown = DYLiveIM.badges(both)
+        check(shown.map(\.url) == ["https://example.invalid/fansclub_new_advanced_badge_3.png", "https://example.invalid/grade.png"],
+              "有新徽章列表时忽略旧列表，且不显示粉丝团底条")
+        check(shown.allSatisfy { $0.clubName.isEmpty }, "没收到加入提示时不显示粉丝团名")
+
+        // 加入粉丝团的提示文案里有名称：按主播 id 记下，之后的弹幕徽章就能带上名称
+        check(DYLiveIM.clubName(fromJoinText: "恭喜 yong 成为第165435名南一枪成员") == "南一枪", "从加入文案取出粉丝团名")
+        check(DYLiveIM.clubName(fromJoinText: "恭喜 yong 加入粉丝团") == nil, "没有名称的文案不乱取")
+        DYLiveIM.rememberClub(name: "恭喜 yong 成为第165435名南一枪成员", anchor: String(anchor))
+        check(DYLiveIM.badges(both).map(\.clubName) == ["南一枪", ""], "粉丝团徽章带上名称，荣誉等级牌不带")
+
         return failures
     }
 }

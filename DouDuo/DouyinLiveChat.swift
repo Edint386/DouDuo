@@ -730,39 +730,29 @@ struct DYLiveChatOverlay: View {
         }
     }
 
-    /// 单个徽章：固定高度，宽度交给图片自身的比例。
-    /// 不用服务端给的宽高——粉丝团灯牌那类图恒为 0x0，按它算会得到空框。
-    /// 加载失败直接不占位，避免等级牌后面留白。
+    /// 单个徽章：固定高度，宽度按图片自身比例展开。
+    /// 粉丝团徽章（imageType 51）右侧跟一个粉丝团名；名称来自加入粉丝团的系统提示，
+    /// 没收到过提示就不显示文字，只显示徽章本身。
     @ViewBuilder private func badge(_ b: DYLiveBadge) -> some View {
         let h = b.displayHeight
         CachedAsyncImage(url: URL(string: b.url)) { phase in
             switch phase {
             case .success(let img):
-                // 有粉丝团名：底色右侧本来就是留白，把名字叠上去才是官方那种完整灯牌
-                if !b.clubName.isEmpty {
-                    ZStack(alignment: .leading) {
-                        img.resizable().scaledToFit().frame(height: h)
+                HStack(spacing: 2) {
+                    img.resizable().scaledToFit().frame(height: h)
+                    if !b.clubName.isEmpty {
                         Text(b.clubName)
-                            .font(.system(size: h * 0.58, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.36))
                             .lineLimit(1)
                             .fixedSize()
-                            .padding(.leading, h * 1.15)
                     }
-                } else {
-                    img.resizable().scaledToFit().frame(height: h)
                 }
             case .failure:
                 Color.clear.frame(width: 0, height: 0)
             case .empty:
-                Color.clear.frame(width: 6, height: h)
+                Color.clear.frame(width: 12, height: h)
             }
-        }
-        // 首次拿到图时把真实像素尺寸记一次，用来确认灯牌到底多宽
-        .onAppear {
-            #if DEBUG
-            Self.measureBadgeIfNeeded(b.url, h: h)
-            #endif
         }
     }
 
