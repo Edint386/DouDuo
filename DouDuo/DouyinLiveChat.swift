@@ -639,7 +639,11 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
 
 /// 挂进窗口，JS 定时器 / WebSocket 才不被系统节流
 struct DYLiveChatHost: UIViewRepresentable {
-    @ObservedObject var chat: DYLiveChat
+    /// 不能用 @ObservedObject：DYLiveChat 每来一条弹幕都会 publish，
+    /// 那样 updateUIView 会被高频调用，把 WebView 从视图树里摘下再挂回，
+    /// WebSocket 跟着反复断线重连，评论就永远加载不出来。
+    /// 只需要在切换游客模式（换了 web 实例）时重挂，所以用普通 let + 局部判断。
+    let chat: DYLiveChat
     func makeUIView(context: Context) -> UIView {
         let v = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         v.clipsToBounds = true
@@ -648,9 +652,10 @@ struct DYLiveChatHost: UIViewRepresentable {
         attach(chat.web, to: v)
         return v
     }
-    /// 切换游客模式会整个换掉 WebView 实例：把旧的摘掉、新的挂上
     func updateUIView(_ uiView: UIView, context: Context) {
-        if uiView.subviews.first !== chat.web { attach(chat.web, to: uiView) }
+        // 只有 web 实例真的换了才重挂一次
+        guard uiView.subviews.first !== chat.web else { return }
+        attach(chat.web, to: uiView)
     }
     private func attach(_ web: WKWebView, to host: UIView) {
         host.subviews.forEach { $0.removeFromSuperview() }
