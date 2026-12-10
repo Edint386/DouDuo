@@ -666,17 +666,18 @@ struct DYLiveChatOverlay: View {
     var ticker: DYLiveIMEvent? = nil
     /// 露出几行（官方横屏 5 行、竖屏多几行）；超出的往上被裁掉，上沿虚化淡出
     var rows: Int = 6
-    /// 一行大约多高（15pt 字 + 上下内边距 + 行距），按官方截图量的
-    static let rowHeight: CGFloat = 30
+    /// 一行大约多高（15pt 字 + 上下内边距 + 行距），按官方截图量的；
+    /// 气泡内边距从 4 收到 3、行距从 5 收到 3 后同步下调，否则固定高度会裁掉最后一行。
+    static let rowHeight: CGFloat = 27
     @ObservedObject private var emoji = DYEmojiStore.shared
     private static let nameColor = Color(red: 0.6, green: 0.85, blue: 1.0)
     private static let giftColor = Color(red: 1.0, green: 0.82, blue: 0.45)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 3) {
             ForEach(messages.suffix(rows + 4)) { m in
                 row(m)
-                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(Capsule().fill(.black.opacity(m.kind == .member || m.kind == .like ? 0.22 : 0.32)))
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .accessibilityIdentifier("live.chat.\(m.kind.rawValue)")
@@ -718,14 +719,14 @@ struct DYLiveChatOverlay: View {
                 ForEach(m.badges, id: \.self) { b in
                     CachedAsyncImage(url: URL(string: b.url)) { img in
                         img.resizable().scaledToFit()
-                            .frame(height: 22)
-                            .frame(maxWidth: 140)
+                            .frame(height: 17)
+                            .frame(maxWidth: 128)
                     } placeholder: {
-                        Color.clear.frame(width: 14, height: 22)
+                        Color.clear.frame(width: 11, height: 17)
                     }
                 }
             }
-            .frame(height: 22)
+            .frame(height: 17)
             .accessibilityHidden(true)
         }
     }

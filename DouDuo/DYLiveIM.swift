@@ -223,7 +223,11 @@ enum DYLiveIM {
         if !raw.isEmpty {
             let dims = raw.map { "\($0.int(4))x\($0.int(3))" }.joined(separator: ",")
             let aspects = out.map { String(format: "%.2f", $0.aspect) }.joined(separator: ",")
-            DYLiveModel.log("DDBADGE n=\(raw.count) dims=\(dims) aspect=\(aspects)")
+            // 同时把 user 里除徽章外可能放会员标识的字段号打出来，用真机数据定位星守护
+            let hint = user.keys.sorted().filter { ![3, 21].contains($0) }.prefix(14)
+                .map { "\($0)=\(user.int($0) > 0 ? "\(user.int($0))" : "b\(user[$0]?.first?.data?.count ?? 0)")" }
+                .joined(separator: " ")
+            DYLiveModel.log("DDBADGE n=\(raw.count) dims=\(dims) aspect=\(aspects) fields=\(hint)")
         }
         #endif
         return Array(out.prefix(3))
