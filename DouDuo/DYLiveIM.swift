@@ -217,7 +217,11 @@ enum DYLiveIM {
 
     /// 粉丝团名称缓存：主播 id → 名称。来源是 FansclubMessage 的加入文案
     /// （“恭喜 xx 成为第 N 名<粉丝团名>成员”），普通弹幕消息里不带名称。
+    ///
+    /// events() 在后台队列跑（热门直播间一秒几十条，并发多个队列块），
+    /// 字典本身不是线程安全的，所以读写都要过锁。
     private static var clubNames: [String: String] = [:]
+    private static let clubNamesLock = NSLock()
 
     /// 从加入文案里取出粉丝团名：「…成为第123名南一枪成员」→「南一枪」
     static func clubName(fromJoinText text: String) -> String? {
@@ -230,20 +234,31 @@ enum DYLiveIM {
 
     static func rememberClub(name: String, anchor: String) {
         guard !anchor.isEmpty, let name = clubName(fromJoinText: name) else { return }
-        if clubNames[anchor] != name { clubNames[anchor] = name }
+        clubNamesLock.lock()
+        defer { clubNamesLock.unlock() }
+        if clubNames[anchor] != name { storeClub(name, for: anchor) }
+    }
+
+    /// 缓存上限：只留最近 200 个主播，超了整体清空（主播的直播间地址会变，攒着也没用）
+    private static func storeClub(_ name: String, for anchor: String) {
+        if clubNames.count >= 200 { clubNames.removeAll(keepingCapacity: true) }
+        clubNames[anchor] = name
+    }
+
+    private static func lookupClub(_ anchor: String) -> String? {
+        clubNamesLock.lock()
+        defer { clubNamesLock.unlock() }
+        return clubNames[anchor]
     }
 
     static func badges(_ user: DYLivePB.Fields?) -> [DYLiveBadge] {
         guard let user else { return [] }
-        #if DEBUG
-        Self.probeUser(user)
-        #endif
         let fresh = user.subs(61)
         let images = fresh.isEmpty ? user.subs(21) : fresh
         var club = ""
         if let data = user.sub(24)?.sub(1) {
             club = data.string(1)
-            if club.isEmpty { club = clubNames[String(data.int(6))] ?? "" }
+            if club.isEmpty { club = lookupClub(String(data.int(6))) ?? "" }
         }
         let clubName = cleanClubName(club)
         var out: [DYLiveBadge] = []
@@ -256,33 +271,6 @@ enum DYLiveIM {
         return out
     }
 
-    #if DEBUG
-    /// 临时诊断：记录“还没见过的徽章组合”。同一组合只记一次，避免刷屏。
-    /// 用来和普通用户（1 / 7 / 51 / 59）对比，找出星守护之类的身份字段。
-    private static var probedBadgeSets = Set<String>()
-
-    static func probeUser(_ user: DYLivePB.Fields) {
-        let types = user.subs(61).map { String($0.int(6)) }.sorted().joined(separator: ",")
-        let legacy = user.subs(21).map { String($0.int(6)) }.sorted().joined(separator: ",")
-        let key = types + "|" + legacy
-        guard probedBadgeSets.insert(key).inserted, probedBadgeSets.count <= 40 else { return }
-        var names: [String] = []
-        for list in [user.subs(61), user.subs(21)] {
-            for img in list {
-                let file = String((img.string(1).split(separator: "/").last ?? "").prefix(46))
-                if !names.contains(file) { names.append(file) }
-            }
-        }
-        // 用户身上其它数字字段：星守护如果是单独的身份标记，多半是这里多出来的一个非 0 值
-        var scalars: [String] = []
-        for k in user.keys.sorted() where ![1, 2, 3, 9, 10, 11, 21, 61].contains(k) {
-            let v = user.int(k)
-            if v > 0 && v < 100000 { scalars.append("\(k)=\(v)") }
-        }
-        let extra = user.keys.sorted().filter { ![1,2,3,4,5,6,9,10,11,12,21,22,23,24,32,38,46,54,55,61,63,64,65,66,67,68,69,70,73,78,1028].contains($0) }
-        DYLiveModel.log("DDUSER types61=[\(types)] types21=[\(legacy)] scalars=\(scalars.joined(separator: " ")) other=\(extra.map(String.init).joined(separator: ",")) imgs=\(names.joined(separator: ","))")
-    }
-    #endif
 
     /// 粉丝团名称清洗：去掉控制字符与替换符，过长截断。
     /// 服务端偶尔给到空/脏数据，直接显示会撑宽灯牌但看不到字。
@@ -438,7 +426,7 @@ enum DYLiveIMTests {
         let (events, methods, stats) = DYLiveIM.events(fromFrame: response, kind: "fetch")
         check(methods.count == 10, "10 条消息都认出类型")
         check(events.map(\.kind) == [.chat, .gift, .member, .like, .social, .emoji, .ended, .like], "各类消息都解出来，不认识的跳过")
-        check(events.first?.badges == [DYLiveBadge(url: "https://example.invalid/lv37.png")], "弹幕带上用户徽章（宽高比）")
+        check(events.first?.badges == [DYLiveBadge(url: "https://example.invalid/lv37.png")], "弹幕带上用户徽章（旧列表）")
         check(stats.likeTotal == 10473, "本场点赞总数")
         check(stats.online == 100, "在线人数")
         check(stats.topViewers == ["https://example.invalid/a.jpg", "https://example.invalid/b.jpg"], "前几名观众头像")

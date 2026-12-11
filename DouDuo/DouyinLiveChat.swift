@@ -671,29 +671,72 @@ struct DYLiveChatOverlay: View {
     var ticker: DYLiveIMEvent? = nil
     /// 露出几行（官方横屏 5 行、竖屏多几行）；超出的往上被裁掉，上沿虚化淡出
     var rows: Int = 6
+    var onChatTouch: (Bool) -> Void = { _ in }
     /// 一行大约多高（15pt 字 + 上下内边距 + 行距），按官方截图量的；
     /// 气泡内边距从 4 收到 3、行距从 5 收到 3 后同步下调，否则固定高度会裁掉最后一行。
     static let rowHeight: CGFloat = 27
+    @State private var followsBottom = true
     @ObservedObject private var emoji = DYEmojiStore.shared
     private static let nameColor = Color(red: 0.6, green: 0.85, blue: 1.0)
     private static let giftColor = Color(red: 1.0, green: 0.82, blue: 0.45)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(messages.suffix(rows + 4)) { m in
-                row(m)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Capsule().fill(.black.opacity(m.kind == .member || m.kind == .like ? 0.22 : 0.32)))
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .accessibilityIdentifier("live.chat.\(m.kind.rawValue)")
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    ForEach(messages) { m in
+                        row(m)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Capsule().fill(.black.opacity(m.kind == .member || m.kind == .like ? 0.22 : 0.32)))
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                            .accessibilityIdentifier("live.chat.\(m.kind.rawValue)")
+                    }
+                    if let t = ticker {
+                        row(t)
+                            .padding(.horizontal, 9).padding(.vertical, 3)
+                            .background(Capsule().fill(.black.opacity(0.18)))
+                            .id(t.id)
+                            .transition(.opacity)
+                            .accessibilityIdentifier("live.chat.ticker")
+                    }
+                    Color.clear.frame(width: 1, height: 1).id("bottom")
+                }
             }
-            if let t = ticker {
-                row(t)
-                    .padding(.horizontal, 9).padding(.vertical, 3)
-                    .background(Capsule().fill(.black.opacity(0.18)))
-                    .id(t.id)
-                    .transition(.opacity)
-                    .accessibilityIdentifier("live.chat.ticker")
+            .defaultScrollAnchor(.bottom)
+            .scrollBounceBehavior(.basedOnSize)
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 2
+            } action: { _, atBottom in
+                followsBottom = atBottom
+            }
+            .onChange(of: messages.last?.id) { _, _ in
+                guard followsBottom else { return }
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+            .onChange(of: ticker?.id) { _, _ in
+                guard followsBottom else { return }
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
+            .simultaneousGesture(DragGesture(minimumDistance: 0)
+                .onChanged { _ in onChatTouch(true) }
+                .onEnded { _ in onChatTouch(false) })
+            .overlay(alignment: .bottomTrailing) {
+                if !followsBottom {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    } label: {
+                        Text("↓ 新消息")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(Capsule().fill(.black.opacity(0.55)))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 8)
+                    .accessibilityIdentifier("live.chat.newMessages")
+                }
             }
         }
         .frame(maxWidth: 320, alignment: .leading)
@@ -705,7 +748,8 @@ struct DYLiveChatOverlay: View {
         .animation(.easeOut(duration: 0.25), value: messages.last?.id)
         .animation(.easeOut(duration: 0.2), value: messages.last?.count)
         .animation(.easeOut(duration: 0.2), value: ticker?.id)
-        .allowsHitTesting(false)
+        .allowsHitTesting(messages.count > rows)
+        .onDisappear { onChatTouch(false) }
         .accessibilityIdentifier("live.chat")
     }
 
@@ -757,21 +801,6 @@ struct DYLiveChatOverlay: View {
             }
         }
     }
-
-    #if DEBUG
-    /// 记录图片落地后的真实像素宽度，确认灯牌比例（只记一次，不参与布局）
-    private static var measuredBadges = Set<String>()
-    private static func measureBadgeIfNeeded(_ urlString: String, h: CGFloat) {
-        guard !measuredBadges.contains(urlString), measuredBadges.count < 60 else { return }
-        measuredBadges.insert(urlString)
-        guard let u = URL(string: urlString) else { return }
-        Task {
-            let img = await ImageCache.shared.diskCachedAsync(u) ?? ImageCache.shared.memoryCached(u)
-            guard let px = img?.size else { DYLiveModel.log("DDBADGEMISS file=\(u.lastPathComponent)"); return }
-            DYLiveModel.log("DDBADGEMEASURE px=\(Int(px.width))x\(Int(px.height)) shown=\(Int(h)) file=\(u.lastPathComponent.prefix(40))")
-        }
-    }
-    #endif
 
     @ViewBuilder private func row(_ m: DYLiveIMEvent) -> some View {
         switch m.kind {

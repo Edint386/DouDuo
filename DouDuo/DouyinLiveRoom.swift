@@ -69,12 +69,6 @@ enum DYLiveEnterClient {
         guard let anchorSec, !anchorSec.isEmpty else { return nil }
         return roomIDsByAnchor[anchorSec]
     }
-    /// 查到后立刻记下，主页这条路径下次就不用再查
-    static func resolvedRoom(webRid: String, anchorSec: String?) -> Bool {
-        guard !webRid.isEmpty else { return false }
-        rememberRoom(webRid: webRid, anchorSec: anchorSec)
-        return true
-    }
     /// 进房接口说已经下播的房间（推荐列表是早先拉的，划到时主播可能已经下播）
     private static var endedRooms = Set<String>()
     static func isEnded(webRid: String) -> Bool { !webRid.isEmpty && endedRooms.contains(webRid) }
@@ -93,11 +87,6 @@ enum DYLiveEnterClient {
         await enter(webRid: webRid, roomID: nil)
     }
 
-    /// 搜索用户结果只给数字 room_id：先换出线路和 owner.web_rid，拼成直播间再进房。
-    static func room(fromRoomID roomID: String, fallbackName: String = "", fallbackAvatar: String? = nil) async -> DYLiveRoom? {
-        await room(fromAnyID: roomID, fallbackName: fallbackName, fallbackAvatar: fallbackAvatar)
-    }
-
     /// 只知道数字房间 id 时用（进房接口的 web_rid 与它不同，实测直接把 room_id 当 web_rid 会回空包）。
     /// 这里两种参数都带上，接口认哪个就用哪个；回包里会带 owner.web_rid，拿到后弹幕页才能连上。
     static func streams(roomID: String) async -> DYLiveEnterStreams? {
@@ -108,7 +97,7 @@ enum DYLiveEnterClient {
     /// 弹幕却留在上一个房间。所以这里分三步：
     ///   1. 这串编号本身能换到直播间 → 看它是不是网页编号
     ///   2. 换到的房间知道主播是谁，而主播的网页编号之前记过 → 用记下的
-    ///   3. 都没有 → 交给调用方用登录态去查（见 resolveMissingRoomID）
+    ///   3. 都没有 → 交给调用方用登录态去查（DYNative.anchorRoomID）
     static func room(fromAnyID id: String, fallbackName: String = "", fallbackAvatar: String? = nil) async -> DYLiveRoom? {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != "0" else { return nil }
@@ -261,7 +250,7 @@ enum DDLogWriter {
         let tail = all.suffix(maxBytes / 2)
         try? handle.truncate(atOffset: 0)
         try? handle.write(contentsOf: tail)
-        try? handle.seekToEndOfFile()
+        _ = handle.seekToEndOfFile()
         written = tail.count
     }
 }
@@ -1819,6 +1808,8 @@ struct DYLiveFeed: View {
     @State private var userScrolling = false
     @State private var gestureStartID: String?
     @State private var scrollEndTask: Task<Void, Never>?
+    /// 弹幕区触摸门闩：弹幕滚动期间锁住外层分页，防止同一个竖滑把直播间也换掉。
+    @State private var chatTouchActive = false
     @FocusState private var inputFocused: Bool
     /// 键盘盖住当前视口底部的高度。分页本身忽略键盘安全区，只用这个值把评论栏抬上去。
     @State private var keyboardOverlap: CGFloat = 0
@@ -2108,6 +2099,7 @@ struct DYLiveFeed: View {
         .onDisappear { dismissPreviewOverlays(); scrollEndTask?.cancel(); cancelFollowPick(); model.deactivate(); chat.close()
             // 离开直播频道必须把方向还给系统：横屏是直播间自己的状态，别带回推荐页
             DYLiveOrientation.shared.followSystem()
+            chatTouchActive = false
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { applyKeyboard($0) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
@@ -2591,6 +2583,7 @@ struct DYLiveFeed: View {
                                    bridge: bridge, onAuthor: { liveAuthor = $0 },
                                    onLike: { await chat.like() },
                                    guest: liveGuest,
+                                   onChatTouch: model.currentID == room.id ? { chatTouchActive = $0 } : { _ in },
                                    showsPreviewFill: classicPreviewChrome)
                         .containerRelativeFrame([.horizontal, .vertical])
                         .contentShape(Rectangle())
@@ -2601,6 +2594,7 @@ struct DYLiveFeed: View {
         }
         .scrollTargetBehavior(.paging)
         .scrollPosition(id: $scrollID)
+        .scrollDisabled(chatTouchActive)
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)
         .ignoresSafeArea(.container, edges: .bottom)
@@ -2857,6 +2851,7 @@ private struct DYLiveRoomPage: View {
     var onLike: () async -> String? = { nil }
     /// 游客模式：不加载账号，点赞 / 关注 / 发言全部关掉
     var guest = false
+    var onChatTouch: (Bool) -> Void = { _ in }
     var showsPreviewFill = true
     /// 横屏观看的状态镜像：系统的旋转回调不会通知 SwiftUI，靠这个单例的 @Published 驱动按钮
     @StateObject private var orientation = DYLiveOrientation.shared
@@ -3023,7 +3018,7 @@ private struct DYLiveRoomPage: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 // 横屏交给贴着播放画面的弹幕层（上三分之一），左下角评论列只在竖屏出现
                                 if (!messages.isEmpty || ticker != nil) && !isLandscape {
-                                    DYLiveChatOverlay(messages: messages, ticker: ticker, rows: 8)
+                                    DYLiveChatOverlay(messages: messages, ticker: ticker, rows: 8, onChatTouch: onChatTouch)
                                 }
                                 // 底部一排（官方同款）：输入框（表情在框里）· 礼物 · 转发 · 更多。底对齐：表情面板展开时别的按钮不跟着飘上去
                                 HStack(alignment: .bottom, spacing: 10) {
@@ -3050,9 +3045,11 @@ private struct DYLiveRoomPage: View {
                                     .accessibilityIdentifier("live.room.share")
                                     Menu {
                                     Button("清屏", systemImage: "rectangle") { model.clean = true }
-                                    Button((orientation.landscape || geo.size.width > geo.size.height) ? "退出横屏" : "横屏观看",
-                                           systemImage: (orientation.landscape || geo.size.width > geo.size.height) ? "rectangle.portrait" : "rectangle.landscape.rotate") {
-                                        orientation.switchFrom(orientation.landscape || geo.size.width > geo.size.height)
+                                    // 和页面主体、贴边旋转按钮用同一个判断，否则折叠机内屏（接近正方形的宽屏）
+                                    // 这里会显示「退出横屏」，点了却转不动
+                                    Button(isLandscape ? "退出横屏" : "横屏观看",
+                                           systemImage: isLandscape ? "rectangle.portrait" : "rectangle.landscape.rotate") {
+                                        orientation.switchFrom(isLandscape)
                                     }
                                     .accessibilityIdentifier("live.room.landscape.menu")
                                     Toggle("横屏弹幕", systemImage: "text.bubble", isOn: $flyDanmakuOn)
