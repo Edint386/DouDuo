@@ -768,20 +768,6 @@ struct DYLiveChatOverlay: View {
         m.user.isEmpty ? Text("") : Text(m.user + (m.kind == .chat || m.kind == .emoji ? "：" : " ")).foregroundStyle(Self.nameColor)
     }
 
-    private func chatInline(_ m: DYLiveIMEvent) -> Text {
-        var out = Text("")
-        for b in m.badges {
-            let key = URL(string: b.backgroundURL ?? b.url)
-            if let key, let img = emoji.inlineImage(key, badge: b, height: b.displayHeight) {
-                out = out + Text(Image(uiImage: img)).baselineOffset(0)
-            } else {
-                out = out + Text("  ")
-            }
-            out = out + Text(" ")
-        }
-        return out + name(m) + emoji.rich(m.text).foregroundStyle(.white)
-    }
-
     /// 昵称前的徽章（等级 / 粉丝团 / 管理），官方下发的图片。
     /// 不按服务端给的宽度算：那对字段并不可靠（实测拿不到时退化成 1:1，
     /// 横向的灯牌会被压成正方形，看起来就是「缩得很小」）。
@@ -805,23 +791,41 @@ struct DYLiveChatOverlay: View {
     /// 星守护粉丝团用胶囊背景图承载徽章和名称；普通粉丝团只显示徽章。
     @ViewBuilder private func badge(_ b: DYLiveBadge) -> some View {
         let h = b.displayHeight
-        CachedAsyncImage(url: URL(string: b.url)) { phase in
-            switch phase {
-            case .success(let img):
-                HStack(spacing: 2) {
-                    img.resizable().scaledToFit().frame(height: h)
-                    if b.isStarGuard, !b.clubName.isEmpty {
-                        Text(b.clubName)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .fixedSize()
+        if b.isStarGuard, let backgroundURL = b.backgroundURL.flatMap(URL.init(string:)) {
+            CachedAsyncImage(url: backgroundURL) { phase in
+                switch phase {
+                case .success(let capsuleImage):
+                    HStack(spacing: 2) {
+                        CachedAsyncImage(url: URL(string: b.url)) { phase in
+                            switch phase {
+                            case .success(let img):
+                                img.resizable().scaledToFit().frame(height: h)
+                            case .failure, .empty:
+                                Color.clear.frame(width: 12, height: h)
+                            }
+                        }
+                        if !b.clubName.isEmpty {
+                            Text(b.clubName)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
                     }
+                    .frame(height: h)
+                    .background(capsuleImage.resizable().scaledToFit())
+                case .failure, .empty:
+                    Color.clear.frame(width: 12, height: h).frame(height: h)
                 }
-            case .failure:
-                Color.clear.frame(width: 0, height: 0)
-            case .empty:
-                Color.clear.frame(width: 12, height: h)
+            }
+        } else {
+            CachedAsyncImage(url: URL(string: b.url)) { phase in
+                switch phase {
+                case .success(let img):
+                    img.resizable().scaledToFit().frame(height: h)
+                case .failure, .empty:
+                    Color.clear.frame(width: 12, height: h)
+                }
             }
         }
     }
@@ -856,9 +860,12 @@ struct DYLiveChatOverlay: View {
             (name(m) + Text(m.text).foregroundStyle(.white.opacity(0.75)))
                 .font(.system(size: 14)).lineLimit(1)
         case .chat:
-            chatInline(m)
+            HStack(alignment: .top, spacing: 4) {
+                badges(m)
+                (name(m) + emoji.rich(m.text).foregroundStyle(.white))
                 .font(.system(size: 15))
                 .lineLimit(2)
+            }
         }
     }
 }
