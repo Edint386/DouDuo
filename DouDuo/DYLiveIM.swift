@@ -243,6 +243,7 @@ enum DYLiveIM {
     private static func storeClub(_ name: String, for anchor: String) {
         if clubNames.count >= 200 { clubNames.removeAll(keepingCapacity: true) }
         clubNames[anchor] = name
+        DYLiveModel.log("DDCLUB anchor=\(anchor) name=\(name)")
     }
 
     private static func lookupClub(_ anchor: String) -> String? {
@@ -255,6 +256,13 @@ enum DYLiveIM {
         guard let user else { return [] }
         let fresh = user.subs(61)
         let images = fresh.isEmpty ? user.subs(21) : fresh
+        let badgeTypes = images.map { $0.int(6) }
+        if badgeTypes.contains(59) {
+            let fileNames = images.compactMap { urlString in
+                urlString.string(1).split(separator: "/").last.map { String($0.prefix(48)) }
+            }
+            DYLiveModel.log("DDBADGE user=\(nickname(user)) types=\(badgeTypes.map(String.init).joined(separator: ",")) imgs=\(fileNames.joined(separator: ","))")
+        }
         var club = ""
         if let data = user.sub(24)?.sub(1) {
             club = data.string(1)
@@ -298,7 +306,13 @@ enum DYLiveIM {
         case "WebcastChatMessage":
             let text = p.string(3)
             guard !text.isEmpty else { return nil }
-            return DYLiveIMEvent(id: id, kind: .chat, user: nickname(p.sub(2)), text: text, badges: badges(p.sub(2)))
+            let user = p.sub(2)
+            let userBadges = user?.subs(61).isEmpty == false ? user?.subs(61) : user?.subs(21)
+            let userBadgeTypes = (userBadges ?? []).map { $0.int(6) }
+            if userBadgeTypes.contains(59) {
+                DYLiveModel.log("DDBADGECHAT user=\(nickname(user)) text=\(text) types=\(userBadgeTypes.map(String.init).joined(separator: ","))")
+            }
+            return DYLiveIMEvent(id: id, kind: .chat, user: nickname(user), text: text, badges: badges(user))
         case "WebcastEmojiChatMessage":
             // emojiContent（Text，field 4）里的图片片段；没有就用 defaultContent（field 5）
             let pieces = p.sub(4)?.subs(4) ?? []
@@ -323,6 +337,7 @@ enum DYLiveIM {
             }
             let user = nickname(p.sub(4))
             guard !user.isEmpty, !content.isEmpty else { return nil }
+            DYLiveModel.log("DDCLUBMSG user=\(user) text=\(content)")
             return DYLiveIMEvent(id: id, kind: .social, user: "", text: content)
 
         case "WebcastMemberMessage":
