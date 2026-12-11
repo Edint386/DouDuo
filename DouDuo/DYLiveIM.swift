@@ -111,8 +111,9 @@ enum DYGzip {
 /// 用户名前的小徽章（荣誉等级 / 粉丝团 / 管理等），官方下发的图片。
 struct DYLiveBadge: Equatable, Hashable {
     var url: String
-    /// 仅粉丝团徽章（imageType 51）有值，画在徽章右侧
+    /// 仅星守护粉丝团徽章（imageType 51 且 URL 含 star_guard）有值，画在徽章右侧
     var clubName: String = ""
+    var isStarGuard: Bool { url.contains("star_guard") }
     /// 与 15pt 文字同一行高
     var displayHeight: Double { 17 }
 }
@@ -273,7 +274,8 @@ enum DYLiveIM {
         for img in images {
             guard let url = imageURL(img) else { continue }
             if img.int(6) == fanStripType { continue }
-            out.append(DYLiveBadge(url: url, clubName: img.int(6) == fanBadgeType ? clubName : ""))
+            let isFanBadge = img.int(6) == fanBadgeType
+            out.append(DYLiveBadge(url: url, clubName: isFanBadge && url.contains("star_guard") ? clubName : ""))
             if out.count >= maxBadges { break }
         }
         return out
@@ -485,6 +487,7 @@ enum DYLiveIMTests {
         let grade = badgeImage(1, "grade.png")
         let strip = badgeImage(7, "fansclub_level_v6_3.png")
         let fanBadge = badgeImage(51, "fansclub_new_advanced_badge_3.png")
+        let starGuardBadge = badgeImage(51, "star_guard_advanced_badge_3.png")
         let anchor: UInt64 = 4212941561308924
         let fanData = f(2, UInt64(3)) + f(3, UInt64(1)) + f(6, anchor)
 
@@ -506,7 +509,11 @@ enum DYLiveIMTests {
         check(DYLiveIM.clubName(fromJoinText: "恭喜 yong 成为第165435名南一枪成员") == "南一枪", "从加入文案取出粉丝团名")
         check(DYLiveIM.clubName(fromJoinText: "恭喜 yong 加入粉丝团") == nil, "没有名称的文案不乱取")
         DYLiveIM.rememberClub(name: "恭喜 yong 成为第165435名南一枪成员", anchor: String(anchor))
-        check(DYLiveIM.badges(both).map(\.clubName) == ["南一枪", ""], "粉丝团徽章带上名称，荣誉等级牌不带")
+        check(DYLiveIM.badges(both).map(\.clubName) == ["", ""], "普通粉丝团徽章不带名称，荣誉等级牌不带")
+        let starGuard = DYLivePB.decode(f(3, "乙")
+            + f(61, strip) + f(61, starGuardBadge) + f(61, grade)
+            + f(24, f(1, fanData)))
+        check(DYLiveIM.badges(starGuard).map(\.clubName) == ["南一枪", ""], "星守护徽章带名称，荣誉等级牌不带")
 
         return failures
     }

@@ -777,8 +777,7 @@ struct DYLiveChatOverlay: View {
     }
 
     /// 单个徽章：固定高度，宽度按图片自身比例展开。
-    /// 粉丝团徽章（imageType 51）右侧跟一个粉丝团名；名称来自加入粉丝团的系统提示，
-    /// 没收到过提示就不显示文字，只显示徽章本身。
+    /// 星守护粉丝团用胶囊背景图承载徽章和名称；普通粉丝团只显示徽章。
     @ViewBuilder private func badge(_ b: DYLiveBadge) -> some View {
         let h = b.displayHeight
         CachedAsyncImage(url: URL(string: b.url)) { phase in
@@ -786,10 +785,10 @@ struct DYLiveChatOverlay: View {
             case .success(let img):
                 HStack(spacing: 2) {
                     img.resizable().scaledToFit().frame(height: h)
-                    if !b.clubName.isEmpty {
+                    if b.isStarGuard, !b.clubName.isEmpty {
                         Text(b.clubName)
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.36))
+                            .foregroundStyle(.white)
                             .lineLimit(1)
                             .fixedSize()
                     }
