@@ -111,12 +111,11 @@ enum DYGzip {
 /// 用户名前的小徽章（荣誉等级 / 粉丝团 / 管理等），官方下发的图片。
 struct DYLiveBadge: Equatable, Hashable {
     var url: String
-    /// 仅星守护粉丝团徽章（imageType 51 且 URL 含 star_guard）有值，画在徽章右侧
+    /// 仅星守护粉丝团徽章（imageType 51 且 URL 含 star_guard）有值，写在徽章自带的金色胶囊上
     var clubName: String = ""
-    var backgroundURL: String?
     var isStarGuard: Bool { url.contains("star_guard") }
-    /// 与 15pt 文字的视觉基线匹配
-    var displayHeight: Double { 20 }
+    /// 徽章按这个高度画；普通评论里画好后还会裁掉四周透明边，实际图案约 14pt，放进 15pt 字的一行
+    var displayHeight: Double { 17 }
 }
 
 /// 直播间头部要的状态：本场点赞、在线人数、前三名观众头像。只更新收到的那几项。
@@ -272,17 +271,13 @@ enum DYLiveIM {
         }
         let clubName = cleanClubName(club)
         var out: [DYLiveBadge] = []
-        var stripURL: String?
         for img in images {
             guard let url = imageURL(img) else { continue }
-            if img.int(6) == fanStripType {
-                stripURL = url
-                continue
-            }
+            // 粉丝团底条不显示（见 fanStripType）：星守护也不用它，官方是把团名直接写在星守护徽章自己的金色胶囊上
+            if img.int(6) == fanStripType { continue }
             let isFanBadge = img.int(6) == fanBadgeType
             out.append(DYLiveBadge(url: url,
-                                   clubName: isFanBadge && url.contains("star_guard") ? clubName : "",
-                                   backgroundURL: isFanBadge && url.contains("star_guard") ? stripURL : nil))
+                                   clubName: isFanBadge && url.contains("star_guard") ? clubName : ""))
             if out.count >= maxBadges { break }
         }
         return out

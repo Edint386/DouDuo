@@ -389,10 +389,8 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         Task {
             for event in events {
                 for badge in event.badges {
-                    for url in [badge.backgroundURL, badge.url].compactMap({ $0 }) {
-                        if let u = URL(string: url), ImageCache.shared.memoryCached(u) == nil {
-                            _ = await ImageCache.shared.load(u)
-                        }
+                    if let u = URL(string: badge.url), ImageCache.shared.memoryCached(u) == nil {
+                        _ = await ImageCache.shared.load(u)
                     }
                 }
             }
@@ -675,6 +673,99 @@ struct DYLiveChatHost: UIViewRepresentable {
     }
 }
 
+/// 普通评论开头的徽章，画成可以嵌进文字里的图片。
+/// 徽章要和昵称、正文排在同一段文字里，评论换到第二行时才能从最左边开始；
+/// 文字里只能放现成的图片，不能放 CachedAsyncImage 这种会自己加载的界面，所以在这里先备好：
+/// 拉图 → 画成一张（高 displayHeight；星守护把团名写在徽章自带的胶囊上）→ 裁掉四周透明边 → 右侧留出间距。
+/// 礼物评论也用这里画好的图，所以两种评论里的徽章长得一样。
+/// 还没备好的徽章先不显示，备好后通知界面重画。
+@MainActor
+final class DYLiveBadgeImages: ObservableObject {
+    static let shared = DYLiveBadgeImages()
+    /// 只用来通知界面「有新徽章备好了」
+    @Published private(set) var version = 0
+    /// 徽章右侧留多少空：none 给礼物评论（间距由 HStack 管），gap 给徽章之间，beforeName 给最后一个徽章和昵称之间
+    enum Trailing: CaseIterable { case none, gap, beforeName }
+    private struct Key: Hashable { let badge: DYLiveBadge; let trailing: Trailing }
+    private var images: [Key: UIImage] = [:]
+    private var pending: Set<DYLiveBadge> = []
+    private var failed: Set<DYLiveBadge> = []
+
+    func image(for b: DYLiveBadge, trailing: Trailing) -> UIImage? {
+        if let img = images[Key(badge: b, trailing: trailing)] { return img }
+        if !failed.contains(b), !pending.contains(b) {
+            pending.insert(b)
+            Task { await prepare(b) }
+        }
+        return nil
+    }
+
+    private func prepare(_ b: DYLiveBadge) async {
+        defer { pending.remove(b) }
+        guard let url = URL(string: b.url), let art = await ImageCache.shared.load(url),
+              let drawn = draw(b, art: art) else {
+            failed.insert(b); return
+        }
+        if images.count > 600 { images.removeAll() }
+        for t in Trailing.allCases {
+            // 与原来 HStack 的间距一致：徽章之间 3pt，最后一个徽章和昵称之间 4pt
+            let pad: CGFloat = switch t { case .none: 0; case .gap: 3; case .beforeName: 4 }
+            images[Key(badge: b, trailing: t)] = pad == 0 ? drawn : Self.padded(drawn, trailing: pad)
+        }
+        version += 1
+    }
+
+    private func draw(_ b: DYLiveBadge, art: UIImage) -> UIImage? {
+        let h = b.displayHeight
+        let view = Group {
+            if b.isStarGuard, !b.clubName.isEmpty {
+                Self.starGuard(art: DYEmojiStore.scaled(art, toFit: CGSize(width: CGFloat.infinity, height: h)),
+                               name: b.clubName, height: h)
+            } else {
+                Image(uiImage: art).resizable().scaledToFit().frame(height: h)
+            }
+        }
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = UIScreen.main.scale
+        guard let full = renderer.uiImage else { return nil }
+        let cut = DYEmojiStore.trimmed(full)
+        guard cut.size.height > DYInlineImage.maxHeight else { return cut }
+        return DYEmojiStore.scaled(cut, toFit: CGSize(width: CGFloat.infinity, height: DYInlineImage.maxHeight))
+    }
+
+    /// 星守护：照官方做法，只用徽章图自己的金色胶囊当底，把胶囊右边的空段拉长，团名写在上面。
+    /// 徽章图（star_guard_advanced_badge_N，90x48）左边是蓝心和箭头，右边是空的金色胶囊。
+    /// 左边连心带箭头保留原样（1.31 倍高），右端圆头保留半个高，只拉长中间：团名多长胶囊就多长。
+    /// 比例按官方截图量的：团名从胶囊左端 1.5 倍胶囊高处开始、字高约 0.6 倍胶囊高、右边留 0.47 倍。
+    /// 团名最多 3 个汉字（英文也差不多宽），胶囊不会长到挤占昵称。
+    private static func starGuard(art: UIImage, name: String, height h: CGFloat) -> some View {
+        let trail = min(h / 2, art.size.width / 3)
+        let lead = max(0, min(h * 1.31, art.size.width - trail - 1))
+        return Text(name)
+            .font(.system(size: h * 0.55, weight: .medium))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.leading, lead)
+            .padding(.trailing, h * 0.41)
+            .frame(height: h)
+            .background(
+                Image(uiImage: art)
+                    .resizable(capInsets: EdgeInsets(top: 0, leading: lead, bottom: 0, trailing: trail),
+                               resizingMode: .stretch)
+            )
+    }
+
+    private static func padded(_ img: UIImage, trailing: CGFloat) -> UIImage {
+        let size = CGSize(width: img.size.width + trailing, height: img.size.height)
+        let fmt = UIGraphicsImageRendererFormat.default()
+        fmt.scale = img.scale
+        return UIGraphicsImageRenderer(size: size, format: fmt).image { _ in
+            img.draw(in: CGRect(origin: .zero, size: img.size))
+        }
+    }
+}
+
 /// 抖音直播同款：左下角滚动聊天列表，最新的在最下面。
 /// 弹幕里的 [表情] 换成官方表情图；礼物带礼物图和个数；大表情显示图片；进场 / 点赞 / 关注用淡一点的样式。
 struct DYLiveChatOverlay: View {
@@ -688,6 +779,7 @@ struct DYLiveChatOverlay: View {
     static let rowHeight: CGFloat = 27
     @State private var followsBottom = true
     @ObservedObject private var emoji = DYEmojiStore.shared
+    @ObservedObject private var badgeImages = DYLiveBadgeImages.shared
     private static let nameColor = Color(red: 0.6, green: 0.85, blue: 1.0)
     private static let giftColor = Color(red: 1.0, green: 0.82, blue: 0.45)
 
@@ -756,9 +848,6 @@ struct DYLiveChatOverlay: View {
         .clipped()
         .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.3),
                                      .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom))
-        .animation(.easeOut(duration: 0.25), value: messages.last?.id)
-        .animation(.easeOut(duration: 0.2), value: messages.last?.count)
-        .animation(.easeOut(duration: 0.2), value: ticker?.id)
         .allowsHitTesting(messages.count > rows)
         .onDisappear { onChatTouch(false) }
         .accessibilityIdentifier("live.chat")
@@ -779,7 +868,9 @@ struct DYLiveChatOverlay: View {
             // 徽章会把后面的昵称和文字挤出气泡，看起来像评论没显示。
             HStack(spacing: 3) {
                 ForEach(m.badges, id: \.self) { b in
-                    badge(b)
+                    if let img = badgeImages.image(for: b, trailing: .none) {
+                        Image(uiImage: img)
+                    }
                 }
             }
             .fixedSize()
@@ -787,47 +878,16 @@ struct DYLiveChatOverlay: View {
         }
     }
 
-    /// 单个徽章：固定高度，宽度按图片自身比例展开。
-    /// 星守护粉丝团用胶囊背景图承载徽章和名称；普通粉丝团只显示徽章。
-    @ViewBuilder private func badge(_ b: DYLiveBadge) -> some View {
-        let h = b.displayHeight
-        if b.isStarGuard, let backgroundURL = b.backgroundURL.flatMap(URL.init(string:)) {
-            CachedAsyncImage(url: backgroundURL) { phase in
-                switch phase {
-                case .success(let capsuleImage):
-                    HStack(spacing: 2) {
-                        CachedAsyncImage(url: URL(string: b.url)) { phase in
-                            switch phase {
-                            case .success(let img):
-                                img.resizable().scaledToFit().frame(height: h)
-                            case .failure, .empty:
-                                Color.clear.frame(width: 12, height: h)
-                            }
-                        }
-                        if !b.clubName.isEmpty {
-                            Text(b.clubName)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                    }
-                    .frame(height: h)
-                    .background(capsuleImage.resizable().scaledToFit())
-                case .failure, .empty:
-                    Color.clear.frame(width: 12, height: h).frame(height: h)
-                }
-            }
-        } else {
-            CachedAsyncImage(url: URL(string: b.url)) { phase in
-                switch phase {
-                case .success(let img):
-                    img.resizable().scaledToFit().frame(height: h)
-                case .failure, .empty:
-                    Color.clear.frame(width: 12, height: h)
-                }
+    /// 普通评论用：徽章当成句子开头的「字」，和昵称、正文排在同一段里，
+    /// 换到第二行时从最左边开始；上下位置和表情一样对准汉字中线。
+    private func badgeText(_ m: DYLiveIMEvent) -> Text {
+        var out = Text("")
+        for (i, b) in m.badges.enumerated() {
+            if let img = badgeImages.image(for: b, trailing: i == m.badges.count - 1 ? .beforeName : .gap) {
+                out = out + DYInlineImage.text(img)
             }
         }
+        return out
     }
 
     @ViewBuilder private func row(_ m: DYLiveIMEvent) -> some View {
@@ -860,12 +920,9 @@ struct DYLiveChatOverlay: View {
             (name(m) + Text(m.text).foregroundStyle(.white.opacity(0.75)))
                 .font(.system(size: 14)).lineLimit(1)
         case .chat:
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                badges(m)
-                (name(m) + emoji.rich(m.text).foregroundStyle(.white))
+            (badgeText(m) + name(m) + emoji.rich(m.text).foregroundStyle(.white))
                 .font(.system(size: 15))
                 .lineLimit(2)
-            }
         }
     }
 }
