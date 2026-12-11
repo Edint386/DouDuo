@@ -54,7 +54,7 @@ final class DYEmojiStore: ObservableObject {
                 let name = String(s[i...close])
                 if let img = images[name] {
                     if !buf.isEmpty { out = out + Text(buf); buf = "" }
-                    out = out + Text(Image(uiImage: img)).baselineOffset(-2)
+                    out = out + Text(Image(uiImage: img)).baselineOffset(0)
                     i = s.index(after: close)
                     continue
                 }
@@ -64,5 +64,33 @@ final class DYEmojiStore: ObservableObject {
         }
         if !buf.isEmpty { out = out + Text(buf) }
         return out
+    }
+
+    func inlineImage(_ key: URL, badge: DYLiveBadge, height: Double) -> UIImage? {
+        guard let source = ImageCache.shared.memoryCached(key) else { return nil }
+        let side = CGFloat(height)
+        if !badge.isStarGuard {
+            return Self.scaled(source, toSide: side)
+        }
+        guard let backgroundURL = badge.backgroundURL.flatMap(URL.init(string:)),
+              let background = ImageCache.shared.memoryCached(backgroundURL) else { return nil }
+        let font = UIFont.systemFont(ofSize: 11, weight: .semibold)
+        let textWidth = (badge.clubName as NSString).size(withAttributes: [.font: font]).width
+        let badgeHeight = side * 0.9
+        let badgeWidth = badgeHeight * 2
+        let horizontalPadding = side * 0.18
+        let width = badgeWidth + horizontalPadding * 2 + textWidth
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = UIScreen.main.scale
+        return UIGraphicsImageRenderer(size: CGSize(width: width, height: side), format: format).image { _ in
+            let frame = CGRect(x: 0, y: 0, width: width, height: side)
+            background.draw(in: frame)
+            Self.scaled(source, toSide: badgeHeight)
+                .draw(at: CGPoint(x: horizontalPadding, y: (side - badgeHeight) / 2))
+            (badge.clubName as NSString).draw(
+                at: CGPoint(x: badgeWidth + horizontalPadding * 1.5, y: (side - font.lineHeight) / 2),
+                withAttributes: [.font: font, .foregroundColor: UIColor.white]
+            )
+        }
     }
 }

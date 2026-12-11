@@ -113,6 +113,7 @@ struct DYLiveBadge: Equatable, Hashable {
     var url: String
     /// 仅星守护粉丝团徽章（imageType 51 且 URL 含 star_guard）有值，画在徽章右侧
     var clubName: String = ""
+    var backgroundURL: String?
     var isStarGuard: Bool { url.contains("star_guard") }
     /// 与 15pt 文字同一行高
     var displayHeight: Double { 17 }
@@ -271,11 +272,17 @@ enum DYLiveIM {
         }
         let clubName = cleanClubName(club)
         var out: [DYLiveBadge] = []
+        var stripURL: String?
         for img in images {
             guard let url = imageURL(img) else { continue }
-            if img.int(6) == fanStripType { continue }
+            if img.int(6) == fanStripType {
+                stripURL = url
+                continue
+            }
             let isFanBadge = img.int(6) == fanBadgeType
-            out.append(DYLiveBadge(url: url, clubName: isFanBadge && url.contains("star_guard") ? clubName : ""))
+            out.append(DYLiveBadge(url: url,
+                                   clubName: isFanBadge && url.contains("star_guard") ? clubName : "",
+                                   backgroundURL: isFanBadge && url.contains("star_guard") ? stripURL : nil))
             if out.count >= maxBadges { break }
         }
         return out

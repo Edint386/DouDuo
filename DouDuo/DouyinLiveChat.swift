@@ -386,6 +386,17 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         logShapes(raw: raw, kind: kind)
         #endif
         guard !events.isEmpty else { return }
+        Task {
+            for event in events {
+                for badge in event.badges {
+                    for url in [badge.backgroundURL, badge.url].compactMap({ $0 }) {
+                        if let u = URL(string: url), ImageCache.shared.memoryCached(u) == nil {
+                            _ = await ImageCache.shared.load(u)
+                        }
+                    }
+                }
+            }
+        }
         if !imActive { imActive = true; DYLiveModel.log("DDLIVEIM active (页面文字停用)") }
         let (list, passing) = DYLiveIM.split(events)
         if !list.isEmpty { messages = DYLiveIM.merge(messages, list) }
@@ -757,6 +768,20 @@ struct DYLiveChatOverlay: View {
         m.user.isEmpty ? Text("") : Text(m.user + (m.kind == .chat || m.kind == .emoji ? "：" : " ")).foregroundStyle(Self.nameColor)
     }
 
+    private func chatInline(_ m: DYLiveIMEvent) -> Text {
+        var out = Text("")
+        for b in m.badges {
+            let key = URL(string: b.backgroundURL ?? b.url)
+            if let key, let img = emoji.inlineImage(key, badge: b, height: b.displayHeight) {
+                out = out + Text(Image(uiImage: img)).baselineOffset(0)
+            } else {
+                out = out + Text("  ")
+            }
+            out = out + Text(" ")
+        }
+        return out + name(m) + emoji.rich(m.text).foregroundStyle(.white)
+    }
+
     /// 昵称前的徽章（等级 / 粉丝团 / 管理），官方下发的图片。
     /// 不按服务端给的宽度算：那对字段并不可靠（实测拿不到时退化成 1:1，
     /// 横向的灯牌会被压成正方形，看起来就是「缩得很小」）。
@@ -831,12 +856,9 @@ struct DYLiveChatOverlay: View {
             (name(m) + Text(m.text).foregroundStyle(.white.opacity(0.75)))
                 .font(.system(size: 14)).lineLimit(1)
         case .chat:
-            HStack(alignment: .top, spacing: 4) {
-                badges(m)
-                (name(m) + emoji.rich(m.text).foregroundStyle(.white))
-                    .font(.system(size: 15))
-                    .lineLimit(2)
-            }
+            chatInline(m)
+                .font(.system(size: 15))
+                .lineLimit(2)
         }
     }
 }
