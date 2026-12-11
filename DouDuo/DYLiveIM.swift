@@ -257,11 +257,11 @@ enum DYLiveIM {
         let fresh = user.subs(61)
         let images = fresh.isEmpty ? user.subs(21) : fresh
         let badgeTypes = images.map { $0.int(6) }
-        if badgeTypes.contains(59) {
+        if badgeTypes.contains(59) || nickname(user).contains("文媒") {
             let fileNames = images.compactMap { urlString in
                 urlString.string(1).split(separator: "/").last.map { String($0.prefix(48)) }
             }
-            DYLiveModel.log("DDBADGE user=\(nickname(user)) types=\(badgeTypes.map(String.init).joined(separator: ",")) imgs=\(fileNames.joined(separator: ","))")
+            DYLiveModel.log("DDBADGE user=\(nickname(user)) fields=\(user.keys.map(String.init).joined(separator: ",")) types=\(badgeTypes.map(String.init).joined(separator: ",")) imgs=\(fileNames.joined(separator: ","))")
         }
         var club = ""
         if let data = user.sub(24)?.sub(1) {
@@ -309,8 +309,9 @@ enum DYLiveIM {
             let user = p.sub(2)
             let userBadges = user?.subs(61).isEmpty == false ? user?.subs(61) : user?.subs(21)
             let userBadgeTypes = (userBadges ?? []).map { $0.int(6) }
-            if userBadgeTypes.contains(59) {
-                DYLiveModel.log("DDBADGECHAT user=\(nickname(user)) text=\(text) types=\(userBadgeTypes.map(String.init).joined(separator: ","))")
+            if userBadgeTypes.contains(59) || nickname(user).contains("文媒") || text == "有呀" {
+                let userShape = p.data(2).map { DYLivePB.shape($0) } ?? ""
+                DYLiveModel.log("DDBADGECHAT user=\(nickname(user)) text=\(text) shape=\(userShape) types=\(userBadgeTypes.map(String.init).joined(separator: ","))")
             }
             return DYLiveIMEvent(id: id, kind: .chat, user: nickname(user), text: text, badges: badges(user))
         case "WebcastEmojiChatMessage":
