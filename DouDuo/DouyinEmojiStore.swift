@@ -54,7 +54,7 @@ final class DYEmojiStore: ObservableObject {
                 let name = String(s[i...close])
                 if let img = images[name] {
                     if !buf.isEmpty { out = out + Text(buf); buf = "" }
-                    out = out + Text(Image(uiImage: img)).baselineOffset(0)
+                    out = out + Text(Image(uiImage: img)).baselineOffset(-2)
                     i = s.index(after: close)
                     continue
                 }

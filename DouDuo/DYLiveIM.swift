@@ -115,8 +115,8 @@ struct DYLiveBadge: Equatable, Hashable {
     var clubName: String = ""
     var backgroundURL: String?
     var isStarGuard: Bool { url.contains("star_guard") }
-    /// 与 15pt 文字同一行高
-    var displayHeight: Double { 17 }
+    /// 与 15pt 文字的视觉基线匹配
+    var displayHeight: Double { 20 }
 }
 
 /// 直播间头部要的状态：本场点赞、在线人数、前三名观众头像。只更新收到的那几项。
