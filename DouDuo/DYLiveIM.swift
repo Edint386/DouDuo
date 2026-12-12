@@ -113,6 +113,8 @@ struct DYLiveBadge: Equatable, Hashable {
     var url: String
     /// 仅星守护粉丝团徽章（imageType 51 且 URL 含 star_guard）有值，写在徽章自带的金色胶囊上
     var clubName: String = ""
+    /// 服务端没有给结构化的“星守护”字段，只能按官方图片 URL 识别；
+    /// 若 CDN 路径改版，失效表现是星守护退化成普通粉丝团徽章、不再写团名，不会崩溃。
     var isStarGuard: Bool { url.contains("star_guard") }
     /// 徽章按这个高度画；普通评论里画好后还会裁掉四周透明边，实际图案约 14pt，放进 15pt 字的一行
     var displayHeight: Double { 17 }
@@ -221,10 +223,40 @@ enum DYLiveIM {
     ///
     /// events() 在后台队列跑（热门直播间一秒几十条，并发多个队列块），
     /// 字典本身不是线程安全的，所以读写都要过锁。
-    private static var clubNames: [String: String] = [:]
+    /// 有界 LRU 缓存：满了只淘汰最久未用的一批，不再一次性清空。
+    /// 字典本身不保留顺序，这里单独维护 key 的插入顺序；数量只有几百，线性移除足够便宜。
+    struct DYBoundedCache<Key: Hashable, Value> {
+        private var values: [Key: Value] = [:]
+        private var order: [Key] = []
+        let capacity: Int
+
+        init(capacity: Int) { self.capacity = max(1, capacity) }
+
+        mutating func insert(_ value: Value, for key: Key) {
+            order.removeAll { $0 == key }
+            order.append(key)
+            values[key] = value
+            while order.count > capacity {
+                let key = order.removeFirst()
+                values.removeValue(forKey: key)
+            }
+        }
+
+        mutating func value(for key: Key) -> Value? {
+            guard let value = values[key] else { return nil }
+            order.removeAll { $0 == key }
+            order.append(key)
+            return value
+        }
+        var count: Int { values.count }
+    }
+
+    private static var clubNames = DYBoundedCache<String, String>(capacity: 200)
     private static let clubNamesLock = NSLock()
 
-    /// 从加入文案里取出粉丝团名：「…成为第123名南一枪成员」→「南一枪」
+    /// 从加入文案里取出粉丝团名：「…成为第123名南一枪成员」→「南一枪」。
+    /// 服务端没有单独下发结构化团名，只能依赖这条中文文案；若文案改版，失效表现是团名悄悄为空，
+    /// 徽章仍显示但不会写名字，不会崩溃。
     static func clubName(fromJoinText text: String) -> String? {
         guard let open = text.range(of: "成为第"), let close = text.range(of: "名", range: open.upperBound..<text.endIndex) else { return nil }
         let afterCount = close.upperBound
@@ -237,33 +269,31 @@ enum DYLiveIM {
         guard !anchor.isEmpty, let name = clubName(fromJoinText: name) else { return }
         clubNamesLock.lock()
         defer { clubNamesLock.unlock() }
-        if clubNames[anchor] != name { storeClub(name, for: anchor) }
+        if clubNames.value(for: anchor) != name { storeClub(name, for: anchor) }
     }
 
-    /// 缓存上限：只留最近 200 个主播，超了整体清空（主播的直播间地址会变，攒着也没用）
+    /// 缓存上限：只留最近插入的 200 个主播；满了一个个淘汰最旧的，避免第 201 个把正在看的主播也一起清掉。
     private static func storeClub(_ name: String, for anchor: String) {
-        if clubNames.count >= 200 { clubNames.removeAll(keepingCapacity: true) }
-        clubNames[anchor] = name
-        DYLiveModel.log("DDCLUB anchor=\(anchor) name=\(name)")
+        clubNames.insert(name, for: anchor)
     }
 
     private static func lookupClub(_ anchor: String) -> String? {
         clubNamesLock.lock()
         defer { clubNamesLock.unlock() }
-        return clubNames[anchor]
+        return clubNames.value(for: anchor)
+    }
+
+    /// 徽章图片列表：field 61 是新版列表，拿不到才退回旧版 field 21。
+    /// 聊天分支之前也判断过一次，但只用于探针；探针删除后统一走这里，避免两处规则漂移。
+    static func badgeImages(_ user: DYLivePB.Fields?) -> [DYLivePB.Fields] {
+        guard let user else { return [] }
+        let fresh = user.subs(61)
+        return fresh.isEmpty ? user.subs(21) : fresh
     }
 
     static func badges(_ user: DYLivePB.Fields?) -> [DYLiveBadge] {
         guard let user else { return [] }
-        let fresh = user.subs(61)
-        let images = fresh.isEmpty ? user.subs(21) : fresh
-        let badgeTypes = images.map { $0.int(6) }
-        if badgeTypes.contains(59) || nickname(user).contains("文媒") {
-            let fileNames = images.compactMap { urlString in
-                urlString.string(1).split(separator: "/").last.map { String($0.prefix(48)) }
-            }
-            DYLiveModel.log("DDBADGE user=\(nickname(user)) fields=\(user.keys.map(String.init).joined(separator: ",")) types=\(badgeTypes.map(String.init).joined(separator: ",")) imgs=\(fileNames.joined(separator: ","))")
-        }
+        let images = badgeImages(user)
         var club = ""
         if let data = user.sub(24)?.sub(1) {
             club = data.string(1)
@@ -311,12 +341,6 @@ enum DYLiveIM {
             let text = p.string(3)
             guard !text.isEmpty else { return nil }
             let user = p.sub(2)
-            let userBadges = user?.subs(61).isEmpty == false ? user?.subs(61) : user?.subs(21)
-            let userBadgeTypes = (userBadges ?? []).map { $0.int(6) }
-            if userBadgeTypes.contains(59) || nickname(user).contains("文媒") || text == "有呀" {
-                let userShape = p.data(2).map { DYLivePB.shape($0) } ?? ""
-                DYLiveModel.log("DDBADGECHAT user=\(nickname(user)) text=\(text) shape=\(userShape) types=\(userBadgeTypes.map(String.init).joined(separator: ","))")
-            }
             return DYLiveIMEvent(id: id, kind: .chat, user: nickname(user), text: text, badges: badges(user))
         case "WebcastEmojiChatMessage":
             // emojiContent（Text，field 4）里的图片片段；没有就用 defaultContent（field 5）
@@ -327,9 +351,6 @@ enum DYLiveIM {
             let gift = p.sub(15)
             let name = gift?.string(16) ?? ""
             let user = p.sub(7)
-            if gift == nil || user == nil {
-                DYLiveModel.log("DDGIFT decode incomplete giftSub=\(gift == nil ? 0 : 1) userSub=\(user == nil ? 0 : 1) fields=\(p.keys.map(String.init).sorted().joined(separator: ","))")
-            }
             let count = Int(max(p.int(29), p.int(5), p.int(6), 1))
             // 连击：同一个人、同一个礼物、同一组（groupId field 11）合成一条，个数往上加
             let key = "gift:\(user?.int(1) ?? 0):\(p.int(2)):\(p.int(11))"
@@ -345,7 +366,6 @@ enum DYLiveIM {
             }
             let user = nickname(p.sub(4))
             guard !user.isEmpty, !content.isEmpty else { return nil }
-            DYLiveModel.log("DDCLUBMSG user=\(user) text=\(content)")
             return DYLiveIMEvent(id: id, kind: .social, user: "", text: content)
 
         case "WebcastMemberMessage":
@@ -521,6 +541,16 @@ enum DYLiveIMTests {
             + f(61, strip) + f(61, starGuardBadge) + f(61, grade)
             + f(24, f(1, fanData)))
         check(DYLiveIM.badges(starGuard).map(\.clubName) == ["南一枪", ""], "星守护徽章带名称，荣誉等级牌不带")
+
+        // 有界缓存：满容量只淘汰最早插入的，不把仍在用的条目一起清空；重复写同 key 只更新值
+        var cache = DYLiveIM.DYBoundedCache<Int, String>(capacity: 2)
+        cache.insert("一", for: 1)
+        cache.insert("二", for: 2)
+        cache.insert("三", for: 3)
+        check(cache.value(for: 1) == nil && cache.value(for: 2) == "二" && cache.value(for: 3) == "三", "缓存满了只淘汰最旧")
+        cache.insert("二改", for: 2)
+        cache.insert("四", for: 4)
+        check(cache.count == 2 && cache.value(for: 2) == "二改" && cache.value(for: 4) == "四", "重复写同 key 只占一个名额")
 
         return failures
     }

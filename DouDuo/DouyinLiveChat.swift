@@ -33,7 +33,6 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     #endif
     private var imMethodCounts: [String: Int] = [:]
     private var imEventCounts: [String: Int] = [:]
-    private var giftDiagnostics = 0
     /// 官网输入框的状态：登录墙 / 禁言这类限制要跟「还在加载」区分开，不能一直显示「连接中」
     enum Composer: Equatable {
         case loading
@@ -140,7 +139,6 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         imFirstAt = nil
         imMethodCounts.removeAll()
         imEventCounts.removeAll()
-        giftDiagnostics = 0
         ticks = 0
         web.load(URLRequest(url: URL(string: "https://live.douyin.com/\(webRid)")!))
         timer?.invalidate()
@@ -422,10 +420,6 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
                 DYLiveModel.log("DDLIVEIM summary room=\(room) guest=\(guest ? 1 : 0) events=\(imEventCounts.values.reduce(0, +)) giftFrames=\(giftFrames) giftEvents=\(imEventCounts["gift"] ?? 0) methods=\(imMethodCounts.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: ","))")
             }
             return
-        }
-        for gift in gifts where giftDiagnostics < 20 {
-            giftDiagnostics += 1
-            DYLiveModel.log("DDGIFT room=\(room) guest=\(guest ? 1 : 0) id=\(gift.id) user=\(gift.user) name=\(gift.giftName.isEmpty ? "-" : gift.giftName) count=\(gift.count) image=\(gift.image == nil ? "none" : "yes")")
         }
     }
 
@@ -716,6 +710,7 @@ final class DYLiveBadgeImages: ObservableObject {
     enum Trailing: CaseIterable { case none, gap, beforeName }
     private struct Key: Hashable { let badge: DYLiveBadge; let trailing: Trailing }
     private var images: [Key: UIImage] = [:]
+    private var imageOrder: [Key] = []
     private var pending: Set<DYLiveBadge> = []
     private var failed: Set<DYLiveBadge> = []
 
@@ -734,11 +729,17 @@ final class DYLiveBadgeImages: ObservableObject {
               let drawn = draw(b, art: art) else {
             failed.insert(b); return
         }
-        if images.count > 600 { images.removeAll() }
         for t in Trailing.allCases {
             // 与原来 HStack 的间距一致：徽章之间 3pt，最后一个徽章和昵称之间 4pt
             let pad: CGFloat = switch t { case .none: 0; case .gap: 3; case .beforeName: 4 }
-            images[Key(badge: b, trailing: t)] = pad == 0 ? drawn : Self.padded(drawn, trailing: pad)
+            let key = Key(badge: b, trailing: t)
+            if images[key] != nil { imageOrder.removeAll { $0 == key } }
+            imageOrder.append(key)
+            images[key] = pad == 0 ? drawn : Self.padded(drawn, trailing: pad)
+        }
+        while images.count > 600, !imageOrder.isEmpty {
+            let oldest = imageOrder.removeFirst()
+            images.removeValue(forKey: oldest)
         }
         version += 1
     }
@@ -990,15 +991,12 @@ struct DYLiveChatOverlay: View {
         m.user.isEmpty ? Text("") : Text(m.user + (m.kind == .chat || m.kind == .emoji ? "：" : " ")).foregroundStyle(Self.nameColor)
     }
 
-    /// 昵称前的徽章（等级 / 粉丝团 / 管理），官方下发的图片。
-    /// 不按服务端给的宽度算：那对字段并不可靠（实测拿不到时退化成 1:1，
-    /// 横向的灯牌会被压成正方形，看起来就是「缩得很小」）。
-    /// 改成只给一个上限盒子，让 scaledToFit 自己按图片真实比例收，
-    /// 灯牌自然横着展开，等级牌自然保持方形。
+    /// 礼物评论里的徽章。和普通评论共用 `DYLiveBadgeImages` 的离屏预渲染结果：
+    /// 原始官方图先按显示高度画好、裁掉透明边，再嵌入界面；不按服务端宽高字段推算。
+    /// 不给外层固定高度：图片加载后宽度会变，固定高度的行不会重新排版，
+    /// 徽章会把后面的昵称和文字挤出气泡，看起来像评论没显示。
     @ViewBuilder private func badges(_ m: DYLiveIMEvent) -> some View {
         if !m.badges.isEmpty {
-            // 不给外层固定高度：图片加载后宽度会变，固定高度的行不会重新排版，
-            // 徽章会把后面的昵称和文字挤出气泡，看起来像评论没显示。
             HStack(spacing: 3) {
                 ForEach(m.badges, id: \.self) { b in
                     if let img = badgeImages.image(for: b, trailing: .none) {

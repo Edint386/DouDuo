@@ -56,18 +56,22 @@ enum DYLiveEnterClient {
 
     /// 主播 → 直播间网页编号（弹幕页用的那串）。直播列表里每个房间都同时带着两者，
     /// 从列表进来时记一笔；之后从用户主页进入同一个主播的直播间，就不用再查接口。
-    /// 只在内存里保留最近 200 个，重启后清空。
-    private static var roomIDsByAnchor: [String: String] = [:]
+    /// 只在内存里保留最近插入的 200 个，重启后清空；满了逐个淘汰最旧的，不一次性全清。
+    private static var roomIDsByAnchor = DYLiveIM.DYBoundedCache<String, String>(capacity: 200)
+    private static let roomIDsLock = NSLock()
     static func rememberRoom(webRid: String, anchorSec: String?) {
         guard !webRid.isEmpty, let anchorSec, !anchorSec.isEmpty else { return }
-        if roomIDsByAnchor[anchorSec] != webRid {
-            if roomIDsByAnchor.count >= 200 { roomIDsByAnchor.removeAll(keepingCapacity: true) }
-            roomIDsByAnchor[anchorSec] = webRid
+        roomIDsLock.lock()
+        defer { roomIDsLock.unlock() }
+        if roomIDsByAnchor.value(for: anchorSec) != webRid {
+            roomIDsByAnchor.insert(webRid, for: anchorSec)
         }
     }
     static func knownRoomID(anchorSec: String?) -> String? {
         guard let anchorSec, !anchorSec.isEmpty else { return nil }
-        return roomIDsByAnchor[anchorSec]
+        roomIDsLock.lock()
+        defer { roomIDsLock.unlock() }
+        return roomIDsByAnchor.value(for: anchorSec)
     }
     /// 进房接口说已经下播的房间（推荐列表是早先拉的，划到时主播可能已经下播）
     private static var endedRooms = Set<String>()
@@ -2059,10 +2063,9 @@ struct DYLiveFeed: View {
         .onChange(of: liveGuest) { _, guest in
             guard chat.setGuest(guest) else { return }
             guard let rid = chatTarget else { return }
-            Task {
-                try? await Task.sleep(for: .milliseconds(200))
-                chat.open(rid)
-            }
+            // setGuest 已经换掉整个 WebView，close 的只是旧实例；open 会生成新的代际令牌，
+            // 旧实例之后的回调会被 generation 拦截，不需要靠固定 200ms 赌关闭完成。
+            chat.open(rid)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             // 从网页版登录回来：隐藏页还停在登录墙，重载一次才会渲染输入框

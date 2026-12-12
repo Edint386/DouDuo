@@ -30,3 +30,8 @@ Local.xcconfig
 .env.*
 !.env.example
 *.dl_secret
+
+# planning-with-files local notes
+task_plan.md
+findings.md
+progress.md
