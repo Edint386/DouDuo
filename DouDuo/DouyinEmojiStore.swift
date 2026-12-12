@@ -114,11 +114,11 @@ enum DYInlineImage {
     /// 图片比这更高，就会把这一行撑高、把文字往下挤（离屏实测 15pt 以内不会）
     static let maxHeight: CGFloat = 15
 
-    static func text(_ img: UIImage) -> Text {
+    static func text(_ img: UIImage, pointSize: CGFloat = 15) -> Text {
         // baselineOffset 正值往上抬：把图片中心抬到汉字中心。
         // 图片这一小段用 1pt 字号：否则这段自己的 15pt 字体也跟着往下挪，会把行撑高约 1.7pt
         Text(Image(uiImage: img))
             .font(.system(size: 1))
-            .baselineOffset(textCenter - img.size.height / 2)
+            .baselineOffset(textCenter * pointSize / 15 - img.size.height / 2)
     }
 }

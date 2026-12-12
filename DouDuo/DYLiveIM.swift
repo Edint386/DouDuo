@@ -327,6 +327,9 @@ enum DYLiveIM {
             let gift = p.sub(15)
             let name = gift?.string(16) ?? ""
             let user = p.sub(7)
+            if gift == nil || user == nil {
+                DYLiveModel.log("DDGIFT decode incomplete giftSub=\(gift == nil ? 0 : 1) userSub=\(user == nil ? 0 : 1) fields=\(p.keys.map(String.init).sorted().joined(separator: ","))")
+            }
             let count = Int(max(p.int(29), p.int(5), p.int(6), 1))
             // 连击：同一个人、同一个礼物、同一组（groupId field 11）合成一条，个数往上加
             let key = "gift:\(user?.int(1) ?? 0):\(p.int(2)):\(p.int(11))"
@@ -346,9 +349,10 @@ enum DYLiveIM {
             return DYLiveIMEvent(id: id, kind: .social, user: "", text: content)
 
         case "WebcastMemberMessage":
-            let user = nickname(p.sub(2))
+            let userFields = p.sub(2)
+            let user = nickname(userFields)
             guard !user.isEmpty else { return nil }
-            return DYLiveIMEvent(id: id, kind: .member, user: user, text: "来了")
+            return DYLiveIMEvent(id: id, kind: .member, user: user, text: "来了", badges: badges(userFields))
         case "WebcastLikeMessage":
             let user = nickname(p.sub(5))
             guard !user.isEmpty else { return nil }
@@ -431,7 +435,7 @@ enum DYLiveIMTests {
         let parts: [Data] = [
             msg("WebcastChatMessage", 1, chatPayload),
             msg("WebcastGiftMessage", 2, gift),
-            msg("WebcastMemberMessage", 3, f(2, user(2, "乙"))),
+            msg("WebcastMemberMessage", 3, f(2, user(2, "乙", badge: "https://example.invalid/member-grade.png"))),
             msg("WebcastLikeMessage", 4, f(2, 3) + f(5, user(3, "丙"))),
             msg("WebcastSocialMessage", 5, f(2, user(4, "丁")) + f(4, 1)),
             msg("WebcastEmojiChatMessage", 6, emojiPayload),
@@ -455,6 +459,7 @@ enum DYLiveIMTests {
         check(acc.likeTotal == 20000 && acc.online == 5, "点赞只增不减、没收到的项不动")
         check(DYLiveRoomStats.short(5) == "5" && DYLiveRoomStats.short(55_000) == "5.5万" && DYLiveRoomStats.short(20_000) == "2万" && DYLiveRoomStats.short(1_234_567) == "123万", "人数写法")
         check(events.first?.user == "甲" && events.first?.text == "主播好[比心]", "弹幕：昵称 + 原文（表情代码保留给界面换图）")
+        check(events[2].badges.map(\.url) == ["https://example.invalid/member-grade.png"], "进场消息带等级徽章")
         let g = events[1]
         check(g.user == "送礼的" && g.giftName == "小心心" && g.image == "https://example.invalid/gift.png", "礼物：送礼人、礼物名、礼物图")
         check(g.id == "gift:9:463:77", "礼物连击按 人+礼物+组 合并")

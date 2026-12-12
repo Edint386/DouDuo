@@ -31,6 +31,9 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     #if DEBUG
     private var imShapeLogged: [String: Int] = [:]
     #endif
+    private var imMethodCounts: [String: Int] = [:]
+    private var imEventCounts: [String: Int] = [:]
+    private var giftDiagnostics = 0
     /// 官网输入框的状态：登录墙 / 禁言这类限制要跟「还在加载」区分开，不能一直显示「连接中」
     enum Composer: Equatable {
         case loading
@@ -135,6 +138,9 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         stats = DYLiveRoomStats()
         imActive = false
         imFirstAt = nil
+        imMethodCounts.removeAll()
+        imEventCounts.removeAll()
+        giftDiagnostics = 0
         ticks = 0
         web.load(URLRequest(url: URL(string: "https://live.douyin.com/\(webRid)")!))
         timer?.invalidate()
@@ -378,9 +384,11 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     }
 
     private func receive(events: [DYLiveIMEvent], methods: [String], kind: String, bytes: Int, raw: Data) {
+        for method in methods { imMethodCounts[method, default: 0] += 1 }
+        for event in events { imEventCounts[event.kind.rawValue, default: 0] += 1 }
         if !methods.isEmpty, imFirstAt == nil {
             imFirstAt = ProcessInfo.processInfo.systemUptime
-            DYLiveModel.log("DDLIVEIM first kind=\(kind) after=\(String(format: "%.2f", imFirstAt! - openedAt))s n=\(methods.count) events=\(events.count)")
+            DYLiveModel.log("DDLIVEIM first kind=\(kind) after=\(String(format: "%.2f", imFirstAt! - openedAt))s room=\(room ?? "-") guest=\(guest ? 1 : 0) n=\(methods.count) events=\(events.count)")
         }
         #if DEBUG
         logShapes(raw: raw, kind: kind)
@@ -395,10 +403,30 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
                 }
             }
         }
-        if !imActive { imActive = true; DYLiveModel.log("DDLIVEIM active (页面文字停用)") }
+        if !imActive {
+            imActive = true
+            DYLiveModel.log("DDLIVEIM active room=\(room ?? "-") guest=\(guest ? 1 : 0) (页面文字停用)")
+        }
+        logGiftDiagnostics(events)
         let (list, passing) = DYLiveIM.split(events)
         if !list.isEmpty { messages = DYLiveIM.merge(messages, list) }
         if let passing { ticker = passing }
+    }
+
+    private func logGiftDiagnostics(_ events: [DYLiveIMEvent]) {
+        guard let room else { return }
+        let gifts = events.filter { $0.kind == .gift }
+        guard !gifts.isEmpty else {
+            if ticks % 30 == 0, !imMethodCounts.isEmpty {
+                let giftFrames = imMethodCounts["WebcastGiftMessage"] ?? 0
+                DYLiveModel.log("DDLIVEIM summary room=\(room) guest=\(guest ? 1 : 0) events=\(imEventCounts.values.reduce(0, +)) giftFrames=\(giftFrames) giftEvents=\(imEventCounts["gift"] ?? 0) methods=\(imMethodCounts.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: ","))")
+            }
+            return
+        }
+        for gift in gifts where giftDiagnostics < 20 {
+            giftDiagnostics += 1
+            DYLiveModel.log("DDGIFT room=\(room) guest=\(guest ? 1 : 0) id=\(gift.id) user=\(gift.user) name=\(gift.giftName.isEmpty ? "-" : gift.giftName) count=\(gift.count) image=\(gift.image == nil ? "none" : "yes")")
+        }
     }
 
     #if DEBUG
@@ -766,6 +794,79 @@ final class DYLiveBadgeImages: ObservableObject {
     }
 }
 
+struct DYLiveChatScrollGeometry: Equatable {
+    var contentHeight: CGFloat
+    var offsetY: CGFloat
+    var containerHeight: CGFloat
+    var bottomInset: CGFloat
+}
+
+/// 弹幕底部跟随的记忆。放在引用对象里：滚动回调每一帧都会来，
+/// 不能把上一帧高度 / offset 写进 @State，否则滚动中反复触发 SwiftUI 重算。
+/// 关键是不用「离底 16pt 以内」这种猜测：用户拖动或惯性向上才退出跟随；
+/// 静止帧、内容变高、程序滚动都不许反改用户意图，只有真正回到 0pt 底边才恢复。
+final class DYLiveChatFollowMemory {
+    enum ScrollPhase {
+        case idle
+        case tracking
+        case interacting
+        case decelerating
+        case animating
+    }
+
+    private var wantsBottom = true
+    private var lastOffsetY: CGFloat?
+    private var lastBottomDistance: CGFloat = 0
+    private var lastOffsetDelta: CGFloat = 0
+    private var phaseUserDriven = false
+    private var touchMovesTowardHistory = false
+
+    var userDriven: Bool { phaseUserDriven || touchMovesTowardHistory }
+
+    func followBottom() {
+        wantsBottom = true
+    }
+
+    func transitionDescription(wants: Bool, userDriven: Bool) -> String {
+        "wants=\(wants ? 1 : 0) bottom=\(String(format: "%.2f", lastBottomDistance)) delta=\(String(format: "%.2f", lastOffsetDelta)) user=\(userDriven ? 1 : 0) touch=\(touchMovesTowardHistory ? 1 : 0) phase=\(phaseUserDriven ? 1 : 0)"
+    }
+
+    func note(newPhase: ScrollPhase) {
+        switch newPhase {
+        case .interacting, .decelerating:
+            phaseUserDriven = true
+        case .idle, .animating, .tracking:
+            phaseUserDriven = false
+        }
+    }
+
+    /// 手指向下拖动会让内容向历史消息方向移动。这个信号只用于抢在几何回调前
+    /// 识别明确触摸方向；是否离开跟随最终仍由真实 offset 变化决定。
+    func noteTouch(active: Bool, translationY: CGFloat) {
+        guard active else {
+            touchMovesTowardHistory = false
+            return
+        }
+        if translationY > 1 { touchMovesTowardHistory = true }
+    }
+
+    func update(geometry: DYLiveChatScrollGeometry, userDriven: Bool) -> Bool {
+        let visibleBottom = max(0, geometry.containerHeight - geometry.bottomInset)
+        let bottomDistance = max(0, geometry.contentHeight - geometry.offsetY - visibleBottom)
+        let offsetDelta = lastOffsetY.map { geometry.offsetY - $0 } ?? 0
+        lastOffsetY = geometry.offsetY
+        lastBottomDistance = bottomDistance
+        lastOffsetDelta = offsetDelta
+
+        if bottomDistance == 0 {
+            wantsBottom = true
+        } else if userDriven, offsetDelta < 0 {
+            wantsBottom = false
+        }
+        return wantsBottom
+    }
+}
+
 /// 抖音直播同款：左下角滚动聊天列表，最新的在最下面。
 /// 弹幕里的 [表情] 换成官方表情图；礼物带礼物图和个数；大表情显示图片；进场 / 点赞 / 关注用淡一点的样式。
 struct DYLiveChatOverlay: View {
@@ -777,7 +878,8 @@ struct DYLiveChatOverlay: View {
     /// 一行大约多高（15pt 字 + 上下内边距 + 行距），按官方截图量的；
     /// 气泡内边距从 4 收到 3、行距从 5 收到 3 后同步下调，否则固定高度会裁掉最后一行。
     static let rowHeight: CGFloat = 27
-    @State private var followsBottom = true
+    @State private var userWantsBottom = true
+    @State private var followMemory = DYLiveChatFollowMemory()
     @ObservedObject private var emoji = DYEmojiStore.shared
     @ObservedObject private var badgeImages = DYLiveBadgeImages.shared
     private static let nameColor = Color(red: 0.6, green: 0.85, blue: 1.0)
@@ -790,14 +892,14 @@ struct DYLiveChatOverlay: View {
                     ForEach(messages) { m in
                         row(m)
                             .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(Capsule().fill(.black.opacity(m.kind == .member || m.kind == .like ? 0.22 : 0.32)))
+                            .background(.black.opacity(m.kind == .member || m.kind == .like ? 0.22 : 0.32), in: DYLiveBubbleShape())
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                             .accessibilityIdentifier("live.chat.\(m.kind.rawValue)")
                     }
                     if let t = ticker {
                         row(t)
                             .padding(.horizontal, 9).padding(.vertical, 3)
-                            .background(Capsule().fill(.black.opacity(0.18)))
+                            .background(.black.opacity(0.18), in: DYLiveBubbleShape())
                             .id(t.id)
                             .transition(.opacity)
                             .accessibilityIdentifier("live.chat.ticker")
@@ -805,27 +907,58 @@ struct DYLiveChatOverlay: View {
                     Color.clear.frame(width: 1, height: 1).id("bottom")
                 }
             }
-            .defaultScrollAnchor(.bottom)
+            // 只让系统负责首次进房和短内容贴底；尺寸变化必须由 userWantsBottom 决定，
+            // 否则新消息 / ticker 一插入，系统会绕过状态机自己把列表拉回底部。
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.bottom, for: .alignment)
             .scrollBounceBehavior(.basedOnSize)
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 2
-            } action: { _, atBottom in
-                followsBottom = atBottom
+            .onScrollPhaseChange { _, newPhase in
+                let phase: DYLiveChatFollowMemory.ScrollPhase = switch newPhase {
+                case .idle: .idle
+                case .tracking: .tracking
+                case .interacting: .interacting
+                case .decelerating: .decelerating
+                case .animating: .animating
+                @unknown default: .idle
+                }
+                followMemory.note(newPhase: phase)
+            }
+            .onScrollGeometryChange(for: DYLiveChatScrollGeometry.self) { geo in
+                DYLiveChatScrollGeometry(contentHeight: geo.contentSize.height,
+                                         offsetY: geo.contentOffset.y,
+                                         containerHeight: geo.containerSize.height,
+                                         bottomInset: geo.contentInsets.bottom)
+            } action: { _, geometry in
+                let wants = followMemory.update(geometry: geometry, userDriven: followMemory.userDriven)
+                if userWantsBottom != wants {
+                    userWantsBottom = wants
+                    #if DEBUG
+                    DYLiveModel.log("DDFOLLOW \(followMemory.transitionDescription(wants: wants, userDriven: followMemory.userDriven))")
+                    #endif
+                }
             }
             .onChange(of: messages.last?.id) { _, _ in
-                guard followsBottom else { return }
+                guard userWantsBottom else { return }
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
             .onChange(of: ticker?.id) { _, _ in
-                guard followsBottom else { return }
+                guard userWantsBottom else { return }
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
             .simultaneousGesture(DragGesture(minimumDistance: 0)
-                .onChanged { _ in onChatTouch(true) }
-                .onEnded { _ in onChatTouch(false) })
+                .onChanged { value in
+                    followMemory.noteTouch(active: true, translationY: value.translation.height)
+                    onChatTouch(true)
+                }
+                .onEnded { value in
+                    followMemory.noteTouch(active: false, translationY: value.translation.height)
+                    onChatTouch(false)
+                })
             .overlay(alignment: .bottomTrailing) {
-                if !followsBottom {
+                if !userWantsBottom {
                     Button {
+                        followMemory.followBottom()
+                        userWantsBottom = true
                         withAnimation(.easeOut(duration: 0.2)) {
                             proxy.scrollTo("bottom", anchor: .bottom)
                         }
@@ -880,11 +1013,11 @@ struct DYLiveChatOverlay: View {
 
     /// 普通评论用：徽章当成句子开头的「字」，和昵称、正文排在同一段里，
     /// 换到第二行时从最左边开始；上下位置和表情一样对准汉字中线。
-    private func badgeText(_ m: DYLiveIMEvent) -> Text {
+    private func badgeText(_ m: DYLiveIMEvent, pointSize: CGFloat = 15) -> Text {
         var out = Text("")
         for (i, b) in m.badges.enumerated() {
             if let img = badgeImages.image(for: b, trailing: i == m.badges.count - 1 ? .beforeName : .gap) {
-                out = out + DYInlineImage.text(img)
+                out = out + DYInlineImage.text(img, pointSize: pointSize)
             }
         }
         return out
@@ -916,13 +1049,21 @@ struct DYLiveChatOverlay: View {
                     emoji.rich(m.text).foregroundStyle(.white).font(.system(size: 15))
                 }
             }
-        case .member, .like, .social, .ended:
+        case .member:
+            (badgeText(m, pointSize: 14) + name(m) + Text(m.text).foregroundStyle(.white.opacity(0.75)))
+                .font(.system(size: 14))
+        case .like, .social, .ended:
             (name(m) + Text(m.text).foregroundStyle(.white.opacity(0.75)))
-                .font(.system(size: 14)).lineLimit(1)
+                .font(.system(size: 14))
         case .chat:
             (badgeText(m) + name(m) + emoji.rich(m.text).foregroundStyle(.white))
                 .font(.system(size: 15))
-                .lineLimit(2)
         }
+    }
+}
+
+private struct DYLiveBubbleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        RoundedRectangle(cornerRadius: min(max(rect.height / 2, 10), 16)).path(in: rect)
     }
 }
