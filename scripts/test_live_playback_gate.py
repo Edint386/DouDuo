@@ -217,6 +217,16 @@ class LivePlaybackGateTests(unittest.TestCase):
         self.assertEqual(suspend.count("vlc.pause()"), 1)
         self.assertEqual(suspend.count("vlc.stop()"), 1)
         self.assertIn("stopsMediaOnBackground", suspend)
+        progress = page.split("private var liveCanProgress", 1)[1].split("private var backgroundSoundEnabled", 1)[0]
+        self.assertIn("DDPlayback.shared.coverHold", progress, "遮罩还在时不能把 suspended 清掉，否则关闭作品播放器会误判 already-foreground")
+        self.assertIn("!DDPlayback.shared.coverHold", progress, "只有遮罩消失且 App 前台才允许清 suspended")
+        author_sheet = page.split(".sheet(item: $liveAuthor", 1)[1].split(".sheet(isPresented: $showFollowLive", 1)[0]
+        self.assertNotIn(".onAppear { DDPlayback.shared.pauseAll(reason: .cover) }", author_sheet, "打开主播主页本身不能暂停直播")
+        self.assertIn("if authorWorkOpen", author_sheet, "退出主播主页时作品播放器仍开着也要兜底释放")
+        self.assertIn("else if authorWorkOpen", author_sheet, "关闭作品播放器时不能无条件重复释放 cover")
+        self.assertIn("onWorkPresentationChange: { presented in", author_sheet, "主页作品播放器开闭要驱动直播暂停/恢复")
+        self.assertIn("DDPlayback.shared.pauseAll(reason: .cover)", author_sheet, "点开主页作品播放器才暂停直播")
+        self.assertIn("DDPlayback.shared.releaseCover()", author_sheet, "关闭主页作品播放器才恢复直播")
         self.assertIn("reason == .cover", suspend)
         self.assertIn("reason == .inactive", suspend)
         self.assertIn("backgroundOutputMuted", suspend)

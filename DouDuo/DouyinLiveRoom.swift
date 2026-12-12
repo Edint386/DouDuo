@@ -884,7 +884,9 @@ final class DYLiveModel: ObservableObject {
             playbackRegisteredActive: DDPlayback.shared.appIsActive,
             applicationActive: applicationActive,
             visible: visible)
-        if allowed, applicationActive { suspended = false }
+        // cover 还盖着时不能清 suspended：它表示直播被覆盖层暂停，不是真的后台锁。
+        // 一旦提前清掉，覆盖层关闭后的恢复会被误判成 already-foreground，VLC 仍停在 paused。
+        if allowed, applicationActive, !DDPlayback.shared.coverHold { suspended = false }
         return allowed && !suspended
     }
 
@@ -1829,6 +1831,8 @@ struct DYLiveFeed: View {
     @State private var scrollEndTask: Task<Void, Never>?
     /// 弹幕区触摸门闩：弹幕滚动期间锁住外层分页，防止同一个竖滑把直播间也换掉。
     @State private var chatTouchActive = false
+    /// 主播主页里的作品播放器是否开着；单独跟踪，退出主页时兜底释放 cover。
+    @State private var authorWorkOpen = false
     @FocusState private var inputFocused: Bool
     /// 键盘盖住当前视口底部的高度。分页本身忽略键盘安全区，只用这个值把评论栏抬上去。
     @State private var keyboardOverlap: CGFloat = 0
@@ -2142,15 +2146,28 @@ struct DYLiveFeed: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .sheet(item: $liveAuthor, onDismiss: { DDPlayback.shared.releaseCover() }) { author in
+        .sheet(item: $liveAuthor, onDismiss: {
+            if authorWorkOpen {
+                authorWorkOpen = false
+                DDPlayback.shared.releaseCover()
+            }
+        }) { author in
             NavigationStack {
                 DYAuthorScreen(bridge: bridge, author: author, onWeb: { url in
                     liveAuthor = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { onWeb(url) }
+                }, onWorkPresentationChange: { presented in
+                    // 只看主播主页时不打断直播；真正点开主页里的作品播放器才暂停，
+                    // 播放器关掉后由 cover 释放触发直播恢复。
+                    if presented {
+                        authorWorkOpen = true
+                        DDPlayback.shared.pauseAll(reason: .cover)
+                    } else if authorWorkOpen {
+                        authorWorkOpen = false
+                        DDPlayback.shared.releaseCover()
+                    }
                 })
             }
-            // 主页里可能点开作品播放：先把直播停住，关掉主页再接上
-            .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }
         }
         .sheet(isPresented: $showFollowLive) {
             DYFollowLiveSheet(bridge: bridge) { room in
