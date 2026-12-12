@@ -19,6 +19,8 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
     private var onUnavailable: (() -> Void)?
 
     var keepsVideoLayer: Bool { enabled || active || starting }
+    /// 系统画中画窗口正开着（或正在打开）
+    var windowOpen: Bool { active || starting }
     var keepsPlaybackOnExit: Bool {
         active || starting || (enabled && controller?.isPictureInPicturePossible == true && (layer?.player?.rate ?? 0) > 0)
     }
@@ -116,6 +118,9 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
         starting = false
         active = true
         fallbackTask?.cancel()
+        // 小窗里播到片尾不自动暂停：暂停那一下系统小窗会亮出大播放键（B256）。
+        // 播完由页面 / DYPiPChain 决定循环还是换片，都会马上接着放
+        layer?.player?.actionAtItemEnd = .none
         if !enabled { controller.stopPictureInPicture() }
         #if DEBUG
         ddWrite("DDPIP started")
@@ -136,6 +141,7 @@ final class DYPictureInPicture: NSObject, ObservableObject, @MainActor AVPicture
 
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
         guard self.controller === controller else { return }
+        if layer?.player?.actionAtItemEnd == AVPlayer.ActionAtItemEnd.none { layer?.player?.actionAtItemEnd = .pause }
         starting = false
         active = false
         #if DEBUG

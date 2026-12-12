@@ -2602,7 +2602,8 @@ struct DYLiveFeed: View {
                                    onLike: { await chat.like() },
                                    guest: liveGuest,
                                    onChatTouch: model.currentID == room.id ? { chatTouchActive = $0 } : { _ in },
-                                   showsPreviewFill: classicPreviewChrome)
+                                   showsPreviewFill: classicPreviewChrome,
+                                   avoidsRail: !classicPreviewChrome)
                         .containerRelativeFrame([.horizontal, .vertical])
                         .contentShape(Rectangle())
                         .accessibilityHidden(model.currentID != room.id)
@@ -2871,6 +2872,8 @@ private struct DYLiveRoomPage: View {
     var guest = false
     var onChatTouch: (Bool) -> Void = { _ in }
     var showsPreviewFill = true
+    /// 简洁 / 极简模式的预览态右缘由功能栏占着：横屏钮要往画面里让一格，不压在模块圆钮上
+    var avoidsRail = false
     /// 横屏观看的状态镜像：系统的旋转回调不会通知 SwiftUI，靠这个单例的 @Published 驱动按钮
     @StateObject private var orientation = DYLiveOrientation.shared
     /// 横屏挂机：若干秒无操作就把主播栏、输入框、礼物/转发/更多、横屏钮全部隐去，
@@ -2932,7 +2935,7 @@ private struct DYLiveRoomPage: View {
             let chromeDimmed = chromeHidden && isLandscape && model.entered && !model.clean
             let topInset = DYLiveLayoutToggle.returnTopInset(paneMinY: interaction.minY, compact: hSize == .compact,
                                                              statusHidden: model.entered,
-                                                             safeTop: max(geo.safeAreaInsets.top, screenTop))
+                                                             safeTop: max(geo.safeAreaInsets.top, screenTop, DYDuoMetrics.windowSafeTop))
             ZStack(alignment: .topLeading) {
                 ZStack {
                 if DYLivePlaybackGate.mask(isCurrent: isCurrent, ready: model.ready, failed: model.playbackError != nil) == .coverPrevious {
@@ -3187,7 +3190,7 @@ private struct DYLiveRoomPage: View {
                 // 不再顶进主播栏那一排，也不跟底部输入框/关闭按钮抢宽度。
                 if isCurrent, !model.clean, !chromeDimmed {
                     landscapeButton
-                        .position(x: video.maxX - Self.landscapeButtonInset(geo),
+                        .position(x: video.maxX - Self.landscapeButtonInset(geo, besideRail: avoidsRail && !model.entered),
                                   y: video.midY)
                 }
             }
@@ -3245,8 +3248,10 @@ private struct DYLiveRoomPage: View {
 
     /// 按钮中心到画面右边缘的距离。竖屏贴边 26pt；横屏刘海一侧安全区通常 44~59pt，
     /// 再留 26pt 给按钮自身，整颗按钮刚好落在可用区域的边缘内，不会被系统手势区吞掉。
-    private static func landscapeButtonInset(_ geo: GeometryProxy) -> CGFloat {
-        max(26, geo.safeAreaInsets.trailing + 26)
+    /// besideRail：右缘有功能栏（54pt 一列 + 外边距）时，按钮整颗落在这一列的左侧。
+    private static func landscapeButtonInset(_ geo: GeometryProxy, besideRail: Bool = false) -> CGFloat {
+        let edge = max(26, geo.safeAreaInsets.trailing + 26)
+        return besideRail ? max(edge, 94) : edge
     }
 
     private var avatar: some View {

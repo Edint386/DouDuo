@@ -227,6 +227,18 @@ struct DYIMMessage: Equatable, Identifiable {
             return .unsupported(awe)
         }
     }
+    /// 分享卡片里带的作者标识：作品被作者隐藏、详情拿不到时，仍可用它打开作者主页
+    var sharedAuthorIDs: (sec: String, uid: String) {
+        let o = json
+        func str(_ keys: [String]) -> String {
+            for k in keys {
+                if let v = o[k] as? String, !v.isEmpty { return v }
+                if let v = (o[k] as? NSNumber)?.stringValue, !v.isEmpty, v != "0" { return v }
+            }
+            return ""
+        }
+        return (str(["sec_uid", "secUid", "sec_user_id", "author_sec_uid"]), str(["uid", "user_id", "author_id", "author_user_id"]))
+    }
     /// 会话列表里的一行预览
     var preview: String {
         switch body {
@@ -861,6 +873,11 @@ final class DYNativeIM {
                 sawHeld = true
                 DYLiveModel.log("DDNATIVEIM delivery held status=\(m.status) server=\(m.serverID > 0)")
                 continue
+            }
+            // 群聊没有单个 peer：服务端 status=0 就表示进了群消息流，所有群成员可见。
+            if c.type == 2 {
+                DYLiveModel.log("DDNATIVEIM delivery group server=\(m.serverID) status=0")
+                return .delivered
             }
             // 对方 uid 解析不出来时不许兜底报成功（2.2.0 的 `if peer > 0` 就是这样放过假成功的）：
             // 宁可判「未确认」交给退避重试，也不在本地先标成功。

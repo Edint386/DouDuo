@@ -33,6 +33,7 @@ struct DYSettingsScreen: View {
     @AppStorage(DYVideoQuality.cellularKey) private var cellularQuality = DYVideoQuality.auto.rawValue
     @State private var cacheBytes: Int64?
     @State private var feedback = FCFeedbackStore.shared
+    @ObservedObject private var notices = ODNoticeStore.shared
     /// 诊断日志：生成后就地变成分享入口，不用再找文件。
     @State private var diagnosticsURL: URL?
     @State private var diagnosticsBusy = false
@@ -135,6 +136,15 @@ struct DYSettingsScreen: View {
                     }
                 } header: { Text("播放") } footer: {
                     Text("倍速、静音、听书、自动连播、铺满宽度、发弹幕在播放页菜单里。")
+                }
+
+                Section {
+                    DYTwoFingerSettingRow(dir: .up, symbol: "arrow.up", title: "双指上滑")
+                    DYTwoFingerSettingRow(dir: .down, symbol: "arrow.down", title: "双指下滑")
+                    DYTwoFingerSettingRow(dir: .left, symbol: "arrow.left", title: "双指左滑")
+                    DYTwoFingerSettingRow(dir: .right, symbol: "arrow.right", title: "双指右滑")
+                } header: { Text("双指手势") } footer: {
+                    Text("在首页用两根手指滑动时触发。默认：上滑作者主页，下滑进出沉浸，左右滑切换分类。")
                 }
 
                 Section {
@@ -264,7 +274,17 @@ struct DYSettingsScreen: View {
                         }
                     }
                     .accessibilityIdentifier("settings.myFeedback")
-                } header: { Text("反馈") }
+                    NavigationLink { ODNoticesScreen(accent: accent) } label: {
+                        DDSettingRow(icon: "bell.badge.fill", tint: DDSettingTint.blue, title: "通知",
+                                     subtitle: notices.unread > 0 ? "有 \(notices.unread) 条新通知" : "新功能、使用教程") {
+                            if notices.unread > 0 {
+                                Text("\(notices.unread)").font(.caption.weight(.bold).monospacedDigit()).foregroundStyle(.white)
+                                    .frame(minWidth: 20, minHeight: 20).background(Color.red, in: Capsule())
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("settings.notices")
+                } header: { Text("反馈与通知") }
 
                 Section {
                     NavigationLink {
@@ -358,12 +378,8 @@ struct DDAboutScreen: View {
                 .frame(maxWidth: .infinity).padding(.vertical, 8)
                 .listRowBackground(Color.clear)
             }
-            Section {
-                ODDouyinAccountRow()
-            } header: { Text("关注我们") } footer: { Text("使用教程、新功能都先在抖音发，长按可复制抖音号") }
-            Section {
-                ODFamilyAppsRows(exclude: .douduo)
-            } header: { Text("我们的其他 App") }
+            // 关注我们 / 我们的其他 App 等：内容从官网 oneduo.app/about/about.json 拉
+            ODAboutSections(app: "douduo")
             Section {
                 Button { showNotes = true } label: {
                     DDSettingRow(icon: "sparkles", tint: DDSettingTint.blue, title: "本版更新内容") { link }
@@ -405,3 +421,30 @@ extension EnvironmentValues {
     @Entry var dyOpenSettings: (() -> Void)? = nil
 }
 
+
+/// 双指手势设置行：一个方向一行，选这个方向触发的动作（存 UserDefaults，首页下次手势起生效）。
+private struct DYTwoFingerSettingRow: View {
+    let dir: DYTwoFingerSwipe.Direction
+    let symbol: String
+    let title: String
+    @AppStorage private var choice: String
+
+    init(dir: DYTwoFingerSwipe.Direction, symbol: String, title: String) {
+        self.dir = dir
+        self.symbol = symbol
+        self.title = title
+        _choice = AppStorage(wrappedValue: DYTwoFingerSwipe.Choice.standard.rawValue, DYTwoFingerSwipe.storageKey(dir))
+    }
+
+    var body: some View {
+        DDSettingRow(icon: symbol, tint: DDSettingTint.orange, title: title) {
+            Picker(title, selection: $choice) {
+                ForEach(DYTwoFingerSwipe.Choice.allCases) { c in
+                    Text(c.title).tag(c.rawValue)
+                }
+            }
+            .labelsHidden()
+            .accessibilityIdentifier("settings.twoFinger.\(dir)")
+        }
+    }
+}

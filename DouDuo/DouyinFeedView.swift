@@ -36,6 +36,8 @@ struct DYAweme: Identifiable, Codable, Equatable, Sendable {
     var q: String? = nil
     let cover: String?
     let images: [String]
+    /// 实况照片：与 images 一一对应的短视频地址，非实况的那张为空串；整组都不是实况时为 nil
+    var liveVideos: [String]? = nil
     let author: Author
     let stats: Stats
     let music: String
@@ -1245,7 +1247,15 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         }
       }
       const urls = new Set(streams);
-      return Object.fromEntries(Object.entries(su.flv_pull_url || {}).filter(([_, u]) => urls.has(u)));
+      const out = Object.fromEntries(Object.entries(su.flv_pull_url || {}).filter(([_, u]) => urls.has(u)));
+      // 原画档只出现在 SDK 数据里（flv_pull_url 最高到蓝光）；已有可播的 H.264 FLV 时才补上，免得跳过 H.265 房间的换流
+      const origin = sdk && sdk.data && sdk.data.origin && sdk.data.origin.main;
+      if (origin && origin.flv && !origin.enableEncryption && Object.keys(out).length && !out.ORIGION) {
+        const params = typeof origin.sdk_params === 'string' ? parse(origin.sdk_params) : origin.sdk_params;
+        const codec = String((params && params.VCodec) || '').toLowerCase();
+        if ((codec === 'h264' || codec === 'avc') && Number(params.vbitrate) > 0) out.ORIGION = origin.flv;
+      }
+      return out;
     };
     const req = (method, path, body, headers = {}) => new Promise(ok => {
       const x = new XMLHttpRequest();
@@ -1351,6 +1361,17 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
       if (!(a && a.images && a.images.length)) return null;
       return audioURL(a && a.video && a.video.play_addr);
     };
+    // 实况照片：images[i].video 是那张照片配的几秒短视频。与 images 逐张对齐（没有视频的给空串），全无则返回 null
+    const liveVideoList = a => {
+      const out = [];
+      for (const i of (a.images || [])) {
+        if (!first(i)) continue;
+        const pa = i.video && (i.video.play_addr || i.video.play_addr_h264);
+        const l = (pa && pa.url_list) || [];
+        out.push(pickRedirect(l) || pickPlay(l) || '');
+      }
+      return out.some(Boolean) ? out : null;
+    };
     const mapA = a => {
       const v = a.video || {}, urls = (v.play_addr && v.play_addr.url_list) || [];
       const st = a.statistics || {};
@@ -1377,6 +1398,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         cover: (a.__ddSelfList ? (first(v.cover) || first(v.origin_cover)) : (first(v.origin_cover) || first(v.cover)))
           || (a.images && a.images[0] && first(a.images[0])) || null,
         images: (a.images || []).map(i => first(i)).filter(Boolean),
+        liveVideos: liveVideoList(a),
         author: { name: (a.author && a.author.nickname) || '', avatar: a.author && first(a.author.avatar_thumb), secUid: a.author && a.author.sec_uid, uid: a.author && a.author.uid ? String(a.author.uid) : null, follow: a.author ? (a.author.follow_status || 0) : 0 },
         awemeType: a.aweme_type || 0,
         publishedAt: typeof a.create_time === 'number' && Number.isFinite(a.create_time) && a.create_time > 0 ? a.create_time : null,
@@ -1593,6 +1615,12 @@ final class DYPreloader {
         let ids = Set(window.map(\.id))
         self.window = Dictionary(window.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         last = (items, index, localOnly)
+        // 下一条/下下条标成高优先级下载：它们可以抢预热，但不能抢当前条。
+        if index + 1 < items.count {
+            DYStreamStore.shared.setNext(Array(items[(index + 1)...].prefix(2).map(\.id)))
+        } else {
+            DYStreamStore.shared.setNext([])
+        }
         // 离开窗口的：释放没被领走的；已领走的只要离当前 ≥2 条就不再记账（页面已经销毁）
         for (id, p) in players where !ids.contains(id) { release(id, p) }
         let near = Set(items[max(0, index - 1)...min(items.count - 1, index + 1)].map(\.id))
@@ -2602,7 +2630,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     }
 
     private func handleTwoFinger(_ dir: DYTwoFingerSwipe.Direction) {
-        let act = DYTwoFingerSwipe.action(dir, authorOpen: authorTarget != nil, current: tab, order: DYTab.allCases)
+        let act = DYTwoFingerSwipe.action(dir, authorOpen: authorTarget != nil, current: tab, order: DYTab.allCases,
+                                       choice: DYTwoFingerSwipe.choice(for: dir))
         DYLiveModel.log("DDTWO dir=\(dir) tab=\(tab) act=\(act) screen=upstream")
         switch act {
         case .openAuthor:
@@ -2614,6 +2643,12 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         case .toggleImmersive:
             guard tab != .live else { return }
             withAnimation(.easeOut(duration: 0.2)) { DYImmersiveState.shared.on.toggle() }
+        case .toggleComments:
+            guard tab != .live else { return }
+            if !showComments, tab == .follow { followCommentItem = DYTwoFingerCurrentVideo.video }
+            guard commentItem != nil else { return }
+            authorTarget = nil
+            withAnimation(.snappy) { showComments.toggle() }
         case .switchTab(let t):
             showComments = false
             tapChannel(t, switchTab: selectTab)
@@ -3140,6 +3175,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                            moreExtras: extras,
                            onEnded: { playNext(after: item.id) })
             .environment(\.dyOfflineVideoPlayback, offlinePlaybackContext(for: item))
+            .environment(\.dyPiPChain, DYPiPChain.Hooks(next: { await pipNext(after: $0) }, settle: { pipSettle($0, $1) }))
     }
 
     private func rateTitle(_ r: Double) -> String { r == 1 ? "正常速度" : String(format: "%g 倍速", r) }
@@ -3419,8 +3455,8 @@ struct DYVideoPage: View {
             }
         }
         .modifier(DYForwardFeedbackPresentation(bottomInset: insets.bottom, isCurrent: isCurrent))
-        .onAppear { if isCurrent { DYTwoFingerCurrentVideo.author = item.author } }
-        .onChange(of: isCurrent) { _, on in if on { DYTwoFingerCurrentVideo.author = item.author } }
+        .onAppear { if isCurrent { DYTwoFingerCurrentVideo.author = item.author; DYTwoFingerCurrentVideo.video = item } }
+        .onChange(of: isCurrent) { _, on in if on { DYTwoFingerCurrentVideo.author = item.author; DYTwoFingerCurrentVideo.video = item } }
     }
 }
 
@@ -4058,7 +4094,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     }
 
     private func handleTwoFinger(_ dir: DYTwoFingerSwipe.Direction) {
-        let act = DYTwoFingerSwipe.action(dir, authorOpen: authorTarget != nil, current: tab, order: DYClassicChannelDrag.order)
+        let act = DYTwoFingerSwipe.action(dir, authorOpen: authorTarget != nil, current: tab, order: DYClassicChannelDrag.order,
+                                       choice: DYTwoFingerSwipe.choice(for: dir))
         DYLiveModel.log("DDTWO dir=\(dir) tab=\(tab) act=\(act) screen=classic")
         switch act {
         case .openAuthor:
@@ -4070,6 +4107,10 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         case .toggleImmersive:
             guard tab != .live else { return }
             withAnimation(.easeOut(duration: 0.2)) { cleanScreen.toggle() }
+        case .toggleComments:
+            guard tab != .live, commentAweme != nil else { return }
+            authorTarget = nil
+            withAnimation(.snappy) { showComments.toggle() }
         case .switchTab(let t):
             selectTab(t)
         case .none: break
@@ -4439,6 +4480,7 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                                endChannelDrag(translation: dx, predicted: predicted, width: width, cancelled: cancelled)
                            } : nil)
             .environment(\.dyOfflineVideoPlayback, offlinePlaybackContext(for: item))
+            .environment(\.dyPiPChain, DYPiPChain.Hooks(next: { await pipNext(after: $0) }, settle: { pipSettle($0, $1) }))
     }
 
     /// 经典顶栏「更多」：铺满宽度 / 静音 / 听书 / 自动连播在表层，其余全在设置页（刷新推荐 / 弹幕 / 界面不在这里重复）。
@@ -4563,34 +4605,37 @@ struct DYUpstreamVideoPage: View {
                 // 长视频：整条缓存好了本地播，没缓存好就走重定向地址流播（1–2 秒起播）。
                 let url = usesOfflineFile ? source : (DYVideoCache.localURL(item.id) ?? source)
                 // 复用影库播放器：横滑快进（带预览缩略图）、双击、长按 2 倍速、竖滑切视频、底部可拖进度条、VLC 兜底
-                PlayerPage.external(id: item.id, title: item.desc, url: url, durationSec: item.duration,
-                                    isActive: isCurrent && !shareCoversOfflineVideo, topInset: insets.top, bottomInset: insets.bottom,
-                                    resumePosition: resume, compactChrome: true,
-                                    preparedPlayer: usesOfflineFile ? nil : { preloader.take(item.id) },
-                                    returnPlayer: usesOfflineFile ? nil : { preloader.giveBack(item.id, $0) },
-                                    onEnded: autoNext ? onEnded : nil,
-                                    onDoubleTap: {
-                                        onDoubleTap()
-                                        heart = true
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { heart = false }
-                                    },
-                                    onSavePosition: onSavePosition, onClose: {}, fillWidth: autoFit,
-                                    onFillWidthChange: { autoFit = $0 },
-                                    danmaku: danmakuOn ? dm.items : [],
-                                    altURL: usesOfflineFile ? nil : source,
-                                    quality: item.q,
-                                    fastURL: usesOfflineFile ? nil : item.playFast.flatMap(URL.init(string:)),
-                                    posterURL: usesOfflineFile ? nil : item.cover.flatMap(URL.init(string:)),
-                                    videoAspect: item.height > 0 ? item.width / item.height : 0,
-                                    headEndSeconds: nil,
-                                    continuationURL: nil,
-                                    boost: boost)
-                    .environment(\.duoCleanScreen, immersed)
+                DYDanmakuFed(feed: dm.feed, enabled: danmakuOn) { danmaku in
+                    PlayerPage.external(id: item.id, title: item.desc, url: url, durationSec: item.duration,
+                                        isActive: isCurrent && !shareCoversOfflineVideo, topInset: insets.top, bottomInset: insets.bottom,
+                                        resumePosition: resume, compactChrome: true,
+                                        preparedPlayer: usesOfflineFile ? nil : { preloader.take(item.id) },
+                                        returnPlayer: usesOfflineFile ? nil : { preloader.giveBack(item.id, $0) },
+                                        onEnded: autoNext ? onEnded : nil,
+                                        onDoubleTap: {
+                                            onDoubleTap()
+                                            heart = true
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { heart = false }
+                                        },
+                                        onSavePosition: onSavePosition, onClose: {}, fillWidth: autoFit,
+                                        onFillWidthChange: { autoFit = $0 },
+                                        danmaku: danmaku,
+                                        altURL: usesOfflineFile ? nil : source,
+                                        quality: item.q,
+                                        fastURL: usesOfflineFile ? nil : item.playFast.flatMap(URL.init(string:)),
+                                        posterURL: usesOfflineFile ? nil : item.cover.flatMap(URL.init(string:)),
+                                        videoAspect: item.height > 0 ? item.width / item.height : 0,
+                                        headEndSeconds: nil,
+                                        continuationURL: nil,
+                                        boost: boost)
+                        .environment(\.duoCleanScreen, immersed)
+                }
             } else if usesOfflineFile {
                 ContentUnavailableView("这个离线视频已移除", systemImage: "airplane")
             } else {
                 // 图集也要有背景音乐（原来只翻图、没声音）
                 DYImageGallery(images: item.images,
+                               liveVideos: item.liveVideos ?? [],
                                musicURL: item.musicURL.flatMap(URL.init(string:)),
                                isActive: isCurrent,
                                muted: muted,
@@ -5051,40 +5096,43 @@ struct DYClassicVideoPage: View {
                 // 长视频：整条缓存好了本地播，没缓存好就走重定向地址流播（1–2 秒起播）。
                 let url = usesOfflineFile ? source : (DYVideoCache.localURL(item.id) ?? source)
                 // 复用播放器：左右切换作者/关注、双击点赞、分区长按、竖滑切视频、底部拖动进度及 VLC 兜底
-                PlayerPage.external(id: item.id, title: item.desc, url: url, durationSec: item.duration,
-                                    isActive: isCurrent, topInset: insets.top, bottomInset: mediaBottomInset + (bottomBar > 0 ? 14 : 0),
-                                    resumePosition: resume, compactChrome: true,
-                                    preparedPlayer: usesOfflineFile ? nil : { preloader.take(item.id) },
-                                    returnPlayer: usesOfflineFile ? nil : { preloader.giveBack(item.id, $0) },
-                                    onEnded: autoNext ? onEnded : nil,
-                                    onDoubleTap: {
-                                        onDoubleTap()
-                                        heart = true
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { heart = false }
-                                    },
-                                    onSavePosition: onSavePosition, onClose: {}, fillWidth: autoFit,
-                                    onFillWidthChange: { autoFit = $0 },
-                                    danmaku: danmakuOn ? dm.items : [],
-                                    altURL: usesOfflineFile ? nil : source,
-                                    quality: item.q,
-                                    fastURL: usesOfflineFile ? nil : item.playFast.flatMap(URL.init(string:)),
-                                    posterURL: usesOfflineFile ? nil : item.cover.flatMap(URL.init(string:)),
-                                    videoAspect: item.videoAspect,
-                                    headEndSeconds: nil,
-                                    continuationURL: nil,
-                                    onSwipeLeft: onChannelDrag == nil && !cleanScreen ? { (onNavigateLeft ?? onAuthor)() } : nil,
-                                    onSwipeRight: onChannelDrag == nil && !cleanScreen ? { onShowFollowing?() } : nil,
-                                    onContextMenu: { if !cleanScreen { showOptions = true } },
-                                    boost: boost,
-                                    onHorizontalDrag: cleanScreen ? nil : onChannelDrag,
-                                    onHorizontalDragEnd: cleanScreen ? nil : onChannelDragEnd)
-                    .environment(\.duoContentInsets, contentInsets)
-                    .environment(\.dyUsesClassicVideoLayout, true)
+                DYDanmakuFed(feed: dm.feed, enabled: danmakuOn) { danmaku in
+                    PlayerPage.external(id: item.id, title: item.desc, url: url, durationSec: item.duration,
+                                        isActive: isCurrent, topInset: insets.top, bottomInset: mediaBottomInset + (bottomBar > 0 ? 14 : 0),
+                                        resumePosition: resume, compactChrome: true,
+                                        preparedPlayer: usesOfflineFile ? nil : { preloader.take(item.id) },
+                                        returnPlayer: usesOfflineFile ? nil : { preloader.giveBack(item.id, $0) },
+                                        onEnded: autoNext ? onEnded : nil,
+                                        onDoubleTap: {
+                                            onDoubleTap()
+                                            heart = true
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { heart = false }
+                                        },
+                                        onSavePosition: onSavePosition, onClose: {}, fillWidth: autoFit,
+                                        onFillWidthChange: { autoFit = $0 },
+                                        danmaku: danmaku,
+                                        altURL: usesOfflineFile ? nil : source,
+                                        quality: item.q,
+                                        fastURL: usesOfflineFile ? nil : item.playFast.flatMap(URL.init(string:)),
+                                        posterURL: usesOfflineFile ? nil : item.cover.flatMap(URL.init(string:)),
+                                        videoAspect: item.videoAspect,
+                                        headEndSeconds: nil,
+                                        continuationURL: nil,
+                                        onSwipeLeft: onChannelDrag == nil && !cleanScreen ? { (onNavigateLeft ?? onAuthor)() } : nil,
+                                        onSwipeRight: onChannelDrag == nil && !cleanScreen ? { onShowFollowing?() } : nil,
+                                        onContextMenu: { if !cleanScreen { showOptions = true } },
+                                        boost: boost,
+                                        onHorizontalDrag: cleanScreen ? nil : onChannelDrag,
+                                        onHorizontalDragEnd: cleanScreen ? nil : onChannelDragEnd)
+                        .environment(\.duoContentInsets, contentInsets)
+                        .environment(\.dyUsesClassicVideoLayout, true)
+                }
             } else if usesOfflineFile {
                 ContentUnavailableView("这个离线视频已移除", systemImage: "airplane")
             } else {
                 // 图集也要有背景音乐（原来只翻图、没声音）
                 DYImageGallery(images: item.images,
+                               liveVideos: item.liveVideos ?? [],
                                musicURL: item.musicURL.flatMap(URL.init(string:)),
                                isActive: isCurrent,
                                muted: DYGalleryAudio.globalMuted,
@@ -6397,6 +6445,14 @@ struct DYCommentPanel: View {
         }
     }
 
+    /// 这条评论是视频作者本人发的（一级评论和楼中楼都用同一判断）。
+    private func isVideoAuthor(_ c: DYComment) -> Bool {
+        guard !DYPendingSend.isLocal(c.id) else { return false }
+        if let s = c.sec, !s.isEmpty, let a = aweme.author.secUid, !a.isEmpty { return s == a }
+        if let u = c.uid, !u.isEmpty, let a = aweme.author.uid, !a.isEmpty { return u == a }
+        return false
+    }
+
     private func rowBody(_ c: DYComment) -> some View {
         HStack(alignment: .top, spacing: 10) {
             authorLink(c) {
@@ -6407,6 +6463,13 @@ struct DYCommentPanel: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
                     authorLink(c) { Text(c.name).font(.caption.weight(.semibold)).lineLimit(1) }
+                    if isVideoAuthor(c) {
+                        Text("作者").font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(theme.status.danger.color(for: scheme)))
+                            .accessibilityIdentifier("douyin.comment.authorBadge")
+                    }
                     if let to = replyTargetName(c) {
                         Image(systemName: "arrowtriangle.right.fill").font(.system(size: 7))
                         Text(to).font(.caption.weight(.semibold)).lineLimit(1)

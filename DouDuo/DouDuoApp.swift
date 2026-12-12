@@ -166,6 +166,8 @@ struct DouDuoApp: App {
         DispatchQueue.main.async { DYDebugSeed.applyIfPresent() }
         // 关于页「去关注」：在抖多自己的作者页里打开，不跳抖音官方 App
         ODDouyinAccount.openInApp = { DYClipboardLinkWatcher.shared.openUser(sec: $0) }
+        // 通知里的抖音视频 / 主页链接也在抖多里打开
+        ODNoticeStore.openInApp = { DYClipboardLinkWatcher.shared.openLink($0) }
         // 信息里的图片/封面都走网页：默认的 URLCache 又小又是内存为主，进聊天每次都要重新下载。
         // 放大到 512MB 磁盘（跨启动复用），能省掉大部分重复请求。
         URLCache.shared = URLCache(memoryCapacity: 64 << 20,
@@ -173,6 +175,7 @@ struct DouDuoApp: App {
                                    diskPath: "dd-url-cache")
         // 自动清理以前版本漏在 tmp 里的视频下载残留（分段目录 / 半截下载），老用户升级后不用手动点清理
         DYStorageFiles.cleanLeftoversAtLaunch()
+        Task { @MainActor in DYCacheLimit.startMonitoring() }
         // 推荐接口新推来的，划到过就跳过
         DYFeedModel.isSeen = { id in DYSeenHistory.enabled && DYSeenHistory.shared.contains(id) }
         DYLaunchMute.apply()
@@ -233,6 +236,8 @@ struct DouDuoApp: App {
             #endif
             .modifier(DYHingeStateRoot())
             .modifier(DYCollectPromptHost(owner: .feed))
+            // 统一通知：新通知打开 App 弹一次
+            .modifier(ODNoticeHost())
             .task(id: scenePhase) {
                 if scenePhase == .active { await DYOfflineDownloads.shared.refreshRetention() }
             }

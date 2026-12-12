@@ -427,6 +427,8 @@ struct PlayerPage: View {
         restrictsPlaybackToPane ? [] : .all
     }
     @Environment(\.dyOfflineVideoPlayback) private var offlineVideoContext
+    /// 画中画小窗连播（推荐流才有）：小窗开着、自动连播开、播完时由 DYPiPChain 在同一个播放器里换片放下一条
+    @Environment(\.dyPiPChain) private var pipChainHooks
     @Environment(\.duoCleanScreen) private var cleanScreen
     @Environment(\.duoContentInsets) private var chromeInsets
     @Environment(\.ddCoverLevel) private var coverLevel
@@ -748,7 +750,8 @@ struct PlayerPage: View {
                     .accessibilityIdentifier("douyin.video.pipState").allowsHitTesting(false)
             }
             #endif
-            if seeking && !cleanScreen {
+            // 沉浸模式下横滑快进也要有预览和目标时间，否则不知道拖到哪了
+            if seeking {
                 seekHUD
             }
             if !usesClassicVideoLayout && !cleanScreen && isActive && !isPlaying && (player != nil || vlc != nil) && !seeking {
@@ -766,9 +769,11 @@ struct PlayerPage: View {
                 .allowsHitTesting(false)
         }
         .overlay(alignment: .bottom) {
-            if isActive && !cleanScreen && !progressOnRail {
+            // 沉浸模式平时不画进度条；横滑快进期间临时显示一条只读进度，松手即收
+            if isActive && (!cleanScreen && !progressOnRail || cleanScreen && seeking) {
                 DDClockReader(clock: clock) { cur in
                 progressBar(cur)
+                    .allowsHitTesting(!cleanScreen)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("视频进度")
                     .accessibilityValue("\(Int(cur.isFinite ? cur : 0)) / \(Int(duration.isFinite ? duration : 0)) 秒")
@@ -871,6 +876,8 @@ struct PlayerPage: View {
             pauseForBackground()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            // 小窗里连播过：回到 App 时交回，列表跳到小窗里最后那条从那个进度接着播；借出去的播放器这页不再用
+            if DYPiPChain.shared.owns(player) { handBackPiPChain(reason: "foreground"); return }
             // 被信息页/我的/设置等盖住时不许自己起播：以前每个播放器都直接监听回前台并恢复，
             // 绕过了 DDPlayback 的遮罩计数 → 停在信息页切出去再回来，外面的视频照样出声。
             // 遮罩期间交给 DDPlayback.releaseCover() 在真正回到首页时统一恢复。
@@ -1067,6 +1074,8 @@ struct PlayerPage: View {
                                  pictureInPictureEnabled: DYAutoPiP.shortVideoWantsAutomaticPiP(
                                      preference: autoPiP, cleanScreen: cleanScreen, isActive: isActive),
                                  onPictureInPictureClose: {
+                                     // 读实时状态（这里的 player 是渲染时绑定的那个值）
+                                     if closePiPChainIfOwned() { return }
                                      userPaused = true
                                      pauseInlineForBackground()
                                  },
@@ -1426,7 +1435,7 @@ struct PlayerPage: View {
             guard let p, player === p, canControlPlayback, isPlaying else { return }
             noteSavedPlayback(completed: true)
             if completeOfflinePlayback() { return }
-            if let onEnded = pageLife.onEnded { onEnded() }
+            if let onEnded = pageLife.onEnded, !pictureInPicture.windowOpen { onEnded() }
             else {
                 p.seek(to: .zero)
                 seamAudio.loopToZero(rate: playRate, muted: outMuted)
@@ -2033,6 +2042,7 @@ struct PlayerPage: View {
     }
 
     private func pauseForBackground() {
+        if DYPiPChain.shared.owns(player) { return }   // 小窗连播借着这个播放器，在小窗里继续放
         let behindOfflineLibrary = DDPlayback.shared.offlineLibraryPresented && offlineContext?.inLibrary != true
         if behindOfflineLibrary, DDRemoteOwner.instance == playbackID { clearRemote() }
         if !behindOfflineLibrary && !DDPlayback.shared.coverHold && pictureInPicture.keepsPlaybackOnExit {
@@ -2327,11 +2337,21 @@ struct PlayerPage: View {
                                                              object: p.currentItem, queue: .main) { _ in
             MainActor.assumeIsolated {
                 guard canControlPlayback, isPlaying, player === p else { return }
-                DYLiveModel.log("DDEND id=\(id.suffix(4)) autoNext=\(pageLife.onEnded != nil) active=\(playbackIsActive)")
+                DYLiveModel.log("DDEND id=\(id.suffix(4)) autoNext=\(pageLife.onEnded != nil) active=\(playbackIsActive) pip=\(pictureInPicture.windowOpen)")
                 if offlineContext?.localOnly != true, continueFromRemote(p) { return }
                 noteSavedPlayback(completed: true)
                 if completeOfflinePlayback() { return }
-                if let onEnded = pageLife.onEnded {
+                // 跟正常刷视频同一个「自动连播」设置：
+                // 小窗开着 → 列表不动，同一个播放器换片放下一条（跳过直播间 / 图文），小窗画面跟着走；
+                // 小窗没开 → 照常切下一条；自动连播关 → 本条循环（下面 else）
+                if pageLife.onEnded != nil, let hooks = pipChainHooks,
+                   DYAutoPiP.chainsInPiP(autoNext: true, pictureInPictureWindowOpen: pictureInPicture.windowOpen) {
+                    // 借出去之后这个播放器放的是别的视频：先摘掉本页的进度 / 播完监听，免得把别人的进度记到本条
+                    if let t = timeToken { p.removeTimeObserver(t); timeToken = nil }
+                    if let o = endObserver { NotificationCenter.default.removeObserver(o); endObserver = nil }
+                    stallGuard?.invalidate(); stallGuard = nil; stallReasonGuard?.invalidate(); stallReasonGuard = nil
+                    DYPiPChain.shared.takeOver(player: p, finishedID: id, rate: playRate, next: hooks.next, settle: hooks.settle)
+                } else if let onEnded = pageLife.onEnded, !pictureInPicture.windowOpen {
                     onEnded()
                 } else {
                     // 抖音同款：单条循环
@@ -2515,7 +2535,34 @@ struct PlayerPage: View {
         }
     }
 
+    /// 小窗连播交回：这页的播放器里放的已是别的视频，不能再当本条用——交回列表后丢掉它，
+    /// 列表跳到小窗最后那条，那页按记住的进度起播（同一条的话本页按进度重建）。
+    /// 小窗被用户关掉时：借出去的播放器停下并交回。返回是否处理了
+    private func closePiPChainIfOwned() -> Bool {
+        guard DYPiPChain.shared.owns(player) else { return false }
+        player?.pause()
+        handBackPiPChain(reason: "pip-closed")
+        return true
+    }
+
+    private func handBackPiPChain(reason: String) {
+        guard let p = player, DYPiPChain.shared.owns(p) else { return }
+        let back = DYPiPChain.shared.hand(back: reason)
+        seamAudio.reset()
+        if back?.0 == id {
+            // 小窗最后放的就是本条（下一条都不可播、回到了本条）：本页按进度重建
+            current = back?.1 ?? 0
+            handoffPosition = back?.1
+            p.pause(); p.replaceCurrentItem(with: nil); player = nil
+            if playbackIsActive { setup() }
+        } else {
+            p.pause(); p.replaceCurrentItem(with: nil); player = nil
+            isPlaying = false
+        }
+    }
+
     private func teardown() {
+        if DYPiPChain.shared.owns(player) { DYPiPChain.shared.hand(back: "teardown") }
         primeObs?.invalidate(); primeObs = nil
         stallGuard?.invalidate(); stallGuard = nil; stallReasonGuard?.invalidate(); stallReasonGuard = nil
         pictureInPicture.invalidate()
