@@ -8,6 +8,53 @@
 
 ## Research Findings
 
+### Phase 19 底部跟随根因与最终规则
+- Phase 18 仍是妥协方案：`bottomTolerance = 16` 会把离底 16pt 内的位置当成底部；`contentGrew` 分支本质仍是猜测；几何 transform 直接改 `@State` 会在滚动中触发 SwiftUI 重算。
+- 更大的系统级来源是无角色 `.defaultScrollAnchor(.bottom)`：按 iOS 18 SDK，`defaultScrollAnchor` 可分 `initialOffset / sizeChanges / alignment`；不写角色会让内容尺寸变化也保持底部锚点，新评论或 ticker 一插入就可能绕过 `userWantsBottom` 自动滚底。
+- iPhoneOS 27.2 SDK 确认 `ScrollPhase` 有 `.idle/.tracking/.interacting/.decelerating/.animating`；因此不需要靠 offset 方向猜测所有滚动来源，程序动画 `.animating` 不应退出跟随，用户拖动/惯性 `.interacting/.decelerating` 才应退出。
+- 最终规则：系统只负责首次进房和短内容贴底（`initialOffset` + `alignment`），不负责 `sizeChanges`；状态机只在真实 `0pt` 底边恢复跟随，用户拖动/惯性且 offset 向历史方向减少才退出；静止帧、内容增高、程序滚动都不反改意图。
+- 触摸向下拖（看历史）作为提前方向信号，只补充 phase 回调的竞态；是否退出仍以真实 offset 减少为准。
+- 该结论已通过 `scripts/test_live_chat_follow_bottom.py` 的编译级用户场景验证；真机 UI 行为仍需装机后确认。
+- 2026-12-13 03:19 构建的 `DouDuo-follow2-031910.app` 已重签为 `DQKHADG4N7.*`、深校验通过并覆盖安装到 iPhone Duo，启动成功；`DDFOLLOW` 只在状态翻转时记录。真机滚动行为尚未经用户确认。
+- 随后用户真机反馈“都没什么问题了”，Phase 19 视为通过；保留 `DDFOLLOW` 低频日志用于未来回归排查。
+
+### Phase 8 真实日志结论
+- 2026-12-12 16:55–17:12，房间 `511024985199`，游客模式开启。
+- `DDLIVEIM active room=511024985199 guest=1` 已出现，说明原始弹幕通道生效，不是 DOM 兜底。
+- 该时段持续收到评论、进场、点赞、关注、房间统计等事件；最后一个汇总约 `17:12:34`，累计 `WebcastChatMessage=90`、`WebcastMemberMessage=1894`、`WebcastLikeMessage=190`。
+- 同一时间段所有汇总均为 `giftFrames=0 giftEvents=0`，没有 `DDGIFT decode incomplete`。因此不是礼物解码失败、UI 过滤失败或游客模式拦截，而是平台在该房间该时段没有下发任何礼物消息。
+- 17:14 切到房间 `521121900953`，原始弹幕通道同样正常；17:17 汇总仍为 `giftFrames=0 giftEvents=0`，但出现 `WebcastGiftSortMessage=2`。这表明礼物相关辅助消息有下发，只是没有实际送礼事件 `WebcastGiftMessage`。
+
+### Phase 9 游客/非游客对照结论
+- 受控对照：同一 iPhone，先以启动参数临时关闭游客模式进入礼物活跃房间 `376188949397`，只观看不做互动。
+- 非游客结果：`17:20:07` 立即收到多枚礼物（点亮粉丝团、粉丝团灯牌、赢麻了、入团卡）；`17:21:04` 汇总 `WebcastGiftMessage=60 giftFrames=60 giftEvents=60`。说明礼物协议、解码和 UI 显示链路都正常。
+- 游客结果：游客态房间 `382937137264` 原始弹幕通道正常，`17:22:18` 汇总 `giftFrames=0 giftEvents=0`，但仍有 `WebcastGiftSortMessage=1`。其他游客态房间也一致为 0。
+- 已验证事实：游客态 `DDKEYS tag=livechat ... keys=000 sess=0`；原始弹幕连接正常；能收到聊天/进场/点赞/GiftSort；不能收到 `WebcastGiftMessage`。
+- 根因：抖音在无登录/无账号态的直播弹幕连接中不下发实际礼物事件。之前历史提交说明里“游客模式礼物消息照常收到”与当前实测不一致，不能再用那条历史记录作为当前结论依据。
+- 平台内部依据未验证：抖音服务端为什么对游客态过滤 `WebcastGiftMessage`（风控、隐私、登录订阅策略或实验开关）无法从客户端日志确定。
+
+### Phase 10 开源替代通道调研
+- 上游 DouDuo 和本地实现只有 `webcast/im/push` / `webcast/im/fetch` 原始弹幕通道；礼物事件类型是 `WebcastGiftMessage`。
+- 开源调研对象：`Johnserf-Seed/f2`、`margbug01/MyDouyin`、`saermart/DouyinLiveWebFetcher`、`cv-cat/catbus`、`zhinjs/zhin`、`wzgrx/PureLive`。
+- `f2` 文档支持游客 `ttwid` 走 `im/fetch`，并声明回调包含 `WebcastGiftMessage`、`WebcastLightGiftMessage`；但它只是解码服务端下发的事件，不提供第二条实时事件来源。
+- `MyDouyin` 的 `live_gifts.go` 是礼物栏目录和送礼接口，不是获取别人的送礼事件；它的 `live_ws.go` / `live_poll.go` 仍是 `im/push/v2` 或 `im/fetch`。
+- `DouyinLiveWebFetcher` 也是自签 `im/push/v2`，没有礼物替代端点。
+- `PureLive` issue #192 的维护者记录：抖音游客连接收到 `GiftSort` 但未收到 `GiftMessage`，并明确等待登录态对照。该公开记录与 DouDuo 本轮实测一致。
+- `WebcastLightGiftMessage` 是另一个事件类型，DouDuo 当前未解析；但本轮游客日志没有出现该 method，不能证明它能替代 `WebcastGiftMessage`。
+- 贡献榜接口 `GET live.douyin.com/webcast/ranklist/audience/` 在开源项目中用于打赏/贡献排行，不是实时事件流。本轮对房间 `7718295982093749030` 分别用无 Cookie 和匿名 `ttwid` 请求，均返回 HTTP 200 且 body 为空；接口在游客/无登录态是否可用未验证。
+
+### Phase 6 现状
+- 游客模式只改变 `WKWebsiteDataStore`、禁发言、禁点赞和隐藏送礼入口；`DYLiveIM.event` 仍会解析 `WebcastGiftMessage`，没有按游客模式过滤礼物消息。
+- `f6c1135` 提交说明记录过真实直播间验证：「弹幕、进场、点赞、礼物消息照常收到」。因此「从未见过送出礼物」不能归因于游客模式；更可能是观看房间/时段没人送礼，或当时只走了 DOM 文字兜底（兜底只把页面文字当 `.chat`，不会识别礼物）。
+- 当前 `.chat` 有 `lineLimit(2)`；`.social/.member/.like` 有 `lineLimit(1)`；`WebcastMemberMessage` 解码时没有把用户徽章放进事件。
+- 聊天行背景统一是 `Capsule`，不会按单行/多行切换形状。
+
+### Phase 6 修改与验证
+- `.chat` 去掉 `lineLimit(2)`；`.social` 和进场/点赞等系统行去掉 `lineLimit(1)`，文本按气泡宽度完整换行，不加尾部省略号。
+- `WebcastMemberMessage` 现在保留用户徽章；`.member` 渲染为「徽章 + 昵称 + 来了」。14pt 行的徽章中线按 15pt 校准值等比例缩放。
+- 聊天行背景换成 `DYLiveBubbleShape`：单行时接近胶囊（`height/2`，最低 10pt），多行时变成 10–16pt 圆角矩形。
+- 游客模式与礼物排查结论：游客模式只禁自己发言/点赞并隐藏送礼入口；接收 `WebcastGiftMessage` 的解析链路不受游客模式影响。历史提交 `f6c1135` 记录过真实直播间礼物消息照常收到。若某次完全看不到礼物，需要区分：房间当时确实没人送礼，还是 `imActive` 未生效、只走了 DOM 文字兜底；本轮没有真实房间复测。
+
 ### 仓库结构
 - 外层目录 `/Users/edint/Library/CloudStorage/OneDrive-个人/Coding/DouDuo` 不是 Git 仓库。
 - `DouDuo/` 是公开副本，当前在 `main`，HEAD `b090554`，工作区干净，远端为 `81199000/DouDuo`。
