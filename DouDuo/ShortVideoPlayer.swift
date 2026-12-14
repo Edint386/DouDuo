@@ -478,10 +478,10 @@ struct PlayerPage: View {
     var boost: DYBoostControl? = nil
     var onHorizontalDrag: ((CGFloat, CGFloat) -> Void)? = nil
     var onHorizontalDragEnd: ((CGFloat, CGFloat, CGFloat, Bool) -> Void)? = nil
-    /// 简洁 / 极简模式：隐藏底部进度条，进度改画在模块入口外圈
+    /// 简洁 / 极简 / 概念简洁：隐藏底部进度条，进度改画在模块入口（概念简洁是导航胶囊）外圈
     @AppStorage("douyin_chrome_mode_v1") private var chromeModeRaw = "classic"
     private var progressOnRail: Bool {
-        offlineContext?.inLibrary != true && (chromeModeRaw == "minimal" || chromeModeRaw == "rail")
+        offlineContext?.inLibrary != true && (chromeModeRaw == "minimal" || chromeModeRaw == "rail" || chromeModeRaw == "conceptRail")
     }
     /// 上一次刷新「正在播放」信息的位置（约每秒一次）
     @State private var lastNowPlaying = -10.0
@@ -535,12 +535,16 @@ struct PlayerPage: View {
     @AppStorage("douyin_playback_rate_v1") private var playbackRate = 1.0
     /// 长按下滑锁定的 2 倍速：只锁当前这条视频，滑到下一条自动回到设置速度
     @State private var lockedBoost = false
+    /// 界面上的倍速按钮给「本条视频」选的速度：只作用当前这条，滑走即清掉、回到设置里的速度
+    @State private var rateOverride: Double?
+    private static let cycleRates = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     /// 当前实际速度：本视频锁了 2 倍就 2 倍，否则跟设置走
     /// 设置里的倍速，直接读 UserDefaults。
     /// 时间观察器和 VLC 回调是播放器创建（预加载）时挂的闭包，里面拿到的 @AppStorage 是当时的旧值，
     /// 之后在「更多」里改倍速，这些闭包还会把播放速率拉回旧值，于是当前视频不变速，滑到下一条才生效。
     private var liveRate: Double {
+        if let rateOverride { return rateOverride }
         let v = UserDefaults.standard.double(forKey: "douyin_playback_rate_v1")
         return v > 0 ? v : 1.0
     }
@@ -585,7 +589,7 @@ struct PlayerPage: View {
     @State private var playbackID = UUID()
     /// 页面是否还挂着：延后执行的建播放器要先看它（页面被回收后不能再领预热池的播放器）
     @State private var pageLife = PageLife()
-    @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
+    @AppStorage(DYLetterboxFill.key) private var letterboxBlur = DYLetterboxFill.defaultOn
     @State private var videoScale: CGFloat = 1
     @Environment(\.dyUsesClassicVideoLayout) private var usesClassicVideoLayout
     @Environment(\.dyCommentVideoFrame) private var commentVideoFrame
@@ -655,15 +659,14 @@ struct PlayerPage: View {
         ZStack {
             // 视频画面区出画前与留边一律纯黑，不随亮色外观变白
             Color.black
-            // All playback entry points share this backdrop. Mask the player's
-            // opaque letterbox below so uncovered areas reveal the blurred cover.
-            // 实时环境光：盖在模糊封面上，出第一帧后淡入；VLC 兜底时没有 AVPlayerItem，保留封面
-            if ambientLevel > 0, vlc == nil, let player {
-                DYAmbientBackdrop(player: player, active: isActive, dim: DYVideoAmbient.dim, fillWidth: fillWidth)
+            // 黑边填充：封面模糊铺底，只处理一次封面、不取帧（VLC 兜底时也能用）
+            // 不等当前条：相邻条挂上就画好（预热池已提前算好），划过来即有填充
+            if letterboxBlur {
+                DYCoverBackdrop(url: posterURL)
                     // 侧栏评论时也铺满上下安全区（左右由外层裁剪），底部不留白边 / 黑边
                     .ignoresSafeArea(edges: restrictsPlaybackToPane ? .vertical : .all)
                     .allowsHitTesting(false)
-                    .accessibilityIdentifier("douyin.video.ambient")
+                    .accessibilityIdentifier("douyin.video.letterbox.cover")
             }
             if usesClassicVideoLayout {
                 GeometryReader { geometry in
@@ -761,12 +764,19 @@ struct PlayerPage: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            playbackBadge(offlinePosition: offlinePosition)
-                // Duo 上 66pt 正好在顶栏下面；其他手机的顶栏让到了安全区下沿，角标跟着往下让
-                .padding(.leading, 14)
-                .padding(.top, DYDuoMetrics.isDuoHardware ? 66 * ui : DYDuoMetrics.windowSafeTop + 56)
-                .animation(commentReduceMotion ? nil : .easeOut(duration: 0.18), value: offlineBadgeVisible)
-                .allowsHitTesting(false)
+            VStack(alignment: .leading, spacing: 6) {
+                playbackBadge(offlinePosition: offlinePosition)
+                    .allowsHitTesting(false)
+                // 平时不显示：长按下滑锁定倍速后才出现（之后点它在各档间切），滑走即收
+                if isActive, !cleanScreen, !seeking, canControlPlayback, player != nil || vlc != nil,
+                   lockedBoost || rateOverride != nil {
+                    speedButton.opacity(rateBoost ? 0 : 1)
+                }
+            }
+            // Duo 上 66pt 正好在顶栏下面；其他手机的顶栏让到了安全区下沿，角标跟着往下让
+            .padding(.leading, 14)
+            .padding(.top, DYDuoMetrics.isDuoHardware ? 66 * ui : DYDuoMetrics.windowSafeTop + 56)
+            .animation(commentReduceMotion ? nil : .easeOut(duration: 0.18), value: offlineBadgeVisible)
         }
         .overlay(alignment: .bottom) {
             // 沉浸模式平时不画进度条；横滑快进期间临时显示一条只读进度，松手即收
@@ -951,15 +961,15 @@ struct PlayerPage: View {
         .onChange(of: playbackRate) { _, newRate in
             // 只有当前这一页自己响应：预加载的相邻页不动，滑过去时由 isActive 路径按新速度起播
             guard isActive else { return }
+            rateOverride = nil
             if !rateBoost { lockedBoost = false }
-            let target = rateBoost ? 2 : newRate
-            // 起播一律原生声音；播放中改速度交给 seamAudio.setRate：原生时就地交接给独立引擎（不断声），
-            // 已在引擎上就直接改引擎速率。不再按 1x / 非 1x 换声音通路。
-            if let v = vlc { v.setRate(Float(target)); dmClock.sync(v.current, playing: v.isPlaying, rate: target) }
-            else if isPlaying {
-                seamAudio.setRate(Float(target))
-                dmClock.sync(seamAudio.currentMediaTime ?? player?.currentTime().seconds ?? current, playing: isPlaying, rate: target)
-            }
+            applyRate(rateBoost ? 2 : newRate)
+        }
+        // 倍速按钮：只改当前这条
+        .onChange(of: rateOverride) { _, _ in
+            guard isActive else { return }
+            if !rateBoost { lockedBoost = false }
+            applyRate(rateBoost ? 2 : liveRate)
         }
         // 锁定/解锁（含锁屏控件改速度）：交给独立音频引擎即时生效
         .onChange(of: lockedBoost) { _, _ in
@@ -976,7 +986,7 @@ struct PlayerPage: View {
                 vlcDeadline?.cancel()
                 vlcDeadline = nil
             }
-            if !active { lockedBoost = false; videoScale = DYVideoFit.releasedScale }   // 滑走就解锁：只锁「当前这条」
+            if !active { lockedBoost = false; rateOverride = nil; videoScale = DYVideoFit.releasedScale }   // 滑走就解锁：只锁「当前这条」
             if active { bindRemote() }
             // Returning from a search result is not a request to play a video
             // the user paused before opening search.
@@ -1105,9 +1115,42 @@ struct PlayerPage: View {
     }
 
     private func pushRailProgress() {
-        guard isActive, progressOnRail else { return }
+        guard isActive, progressOnRail || DYImmersiveState.shared.on else { return }
         let pos = seeking ? seekPreview : current
         DDRailProgress.shared.update(id: id, fraction: duration > 0 ? pos / duration : 0, seeking: seeking)
+    }
+
+    /// 播放中改速度：起播一律原生声音；播放中交给 seamAudio.setRate，原生时就地交接给独立引擎（不断声），
+    /// 已在引擎上就直接改引擎速率。不再按 1x / 非 1x 换声音通路。
+    private func applyRate(_ target: Double) {
+        if let v = vlc { v.setRate(Float(target)); dmClock.sync(v.current, playing: v.isPlaying, rate: target) }
+        else if isPlaying {
+            seamAudio.setRate(Float(target))
+            dmClock.sync(seamAudio.currentMediaTime ?? player?.currentTime().seconds ?? current, playing: isPlaying, rate: target)
+        }
+    }
+
+    /// 倍速按钮：在 0.75 / 1 / 1.25 / 1.5 / 2 之间循环，只作用当前这条
+    private func cycleRate() {
+        let rates = Self.cycleRates
+        let now = effectiveRate
+        let idx = rates.firstIndex { abs($0 - now) < 0.01 }
+        rateOverride = rates[((idx ?? rates.firstIndex(of: 1.0) ?? 0) + 1) % rates.count]
+    }
+
+    private var speedButton: some View {
+        Button(action: cycleRate) {
+            Label(rateText(effectiveRate), systemImage: "speedometer")
+                .font(.caption.weight(.bold)).monospacedDigit()
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 32)
+                .background(.black.opacity(0.45), in: .capsule)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("倍速 " + rateText(effectiveRate))
+        .accessibilityIdentifier("douyin.speedButton")
     }
 
     /// 长按加速开始/结束。手势层和右侧按钮（DYBoostControl）共用。

@@ -294,9 +294,11 @@ enum DYNativePublishOutcome {
 extension DYNative {
     @MainActor
     static func publishComment(_ awemeID: String, text: String, replyID: String?, replyToReplyID: String?,
-                               ticketWeb: WKWebView?, op: String) async -> DYNativePublishOutcome {
-        var form: [(String, String)] = [("aweme_id", awemeID), ("text", text), ("text_extra", "[]"),
-                                        ("comment_send_celltime", "0"), ("comment_video_celltime", "0")]
+                               meta: DYCommentMeta, ticketWeb: WKWebView?, op: String) async -> DYNativePublishOutcome {
+        // 字段与顺序照官方网页客户端
+        var form: [(String, String)] = [("aweme_id", awemeID), ("comment_send_celltime", String(meta.sendCellMS)),
+                                        ("comment_video_celltime", String(meta.videoCellMS)), ("one_level_comment_rank", "-1"),
+                                        ("paste_edit_method", "non_paste"), ("text", text), ("text_extra", "[]")]
         if let replyID, !replyID.isEmpty, replyID != "0" {
             form.append(("reply_id", replyID))
             form.append(("reply_to_reply_id", (replyToReplyID?.isEmpty == false ? replyToReplyID! : "0")))
@@ -465,6 +467,11 @@ enum DYLiveChatOutcome {
 }
 
 extension DYNative {
+    /// 直播间写操作（发言、点赞）走原生直连：关。
+    /// 直连请求不带登录票据签名头，扫码登录的会话发出去先回 403，随后服务端作废整个登录（直播间、私信、我的页一起掉）。
+    /// 发言改回网页里官方编辑器提交；点赞没有网页兜底，只做本地动画。查清票据签名前不许开。
+    static let liveWriteEnabled = false
+
     /// 直播发言：和发评论一样自己签 a_bogus，用共享的网页登录 cookie 直连 live.douyin.com。
     /// 官网直播间没有发送按钮，编辑器只绑了回车，所以原生直发比在隐藏页里伪造输入更可靠。
     @MainActor

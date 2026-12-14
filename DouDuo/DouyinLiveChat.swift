@@ -151,7 +151,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         }
         Task { [weak self] in
             let logged = await DYNativeCookies.loggedIn()
-            let ok = DYNative.enabled && logged
+            let ok = DYNative.enabled && DYNative.liveWriteEnabled && logged
             guard let self, self.room == webRid else { return }
             self.canSendNatively = ok
         }
@@ -163,7 +163,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         guard let targetRoom = room else { return "评论区连接中，请稍后再试" }
         let token = generation
         // 先走原生直发（跟发评论同一套签名），失败再回到网页里由官方编辑器提交
-        if DYNative.enabled, let rid = await resolveNativeRoomID() {
+        if DYNative.enabled, DYNative.liveWriteEnabled, let rid = await resolveNativeRoomID() {
             let outcome = await DYNative.sendLiveChat(roomID: rid, webRID: targetRoom, content: text)
             guard room == targetRoom, generation == token else {
                 return "直播间已切换，原发言结果未确认，请勿连续重发"
@@ -246,7 +246,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
             if pendingLikes > 0, room == targetRoom { scheduleLikeFlush(for: targetRoom) }
         }
         let token = generation
-        guard DYNative.enabled else { DYLiveModel.log("DDLIKE live state=unavailable why=native-off"); return }
+        guard DYNative.enabled, DYNative.liveWriteEnabled else { DYLiveModel.log("DDLIKE live state=unavailable why=native-off"); return }
         // 房间号取不到就多等几轮（页面刚重载 / 刚进房时 SSR 还没写好），仍取不到就静默放弃，不弹窗
         var rid: String?
         for _ in 0..<6 {
@@ -508,6 +508,18 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     private func resolveNativeRoomID() async -> String? {
         guard let webRid = room else { return nil }
         if nativeRoomFor == webRid, let id = nativeRoomID, !id.isEmpty { return id }
+        // 原生开关：从匿名进房接口拿数字 room_id（不带登录、约 0.4 秒），不用等直播网页加载
+        if DYNativeSwitch.liveRoomID.on {
+            let t0 = Date()
+            if let s = await DYLiveEnterClient.streams(webRid: webRid), !s.id.isEmpty {
+                guard room == webRid else { return nil }
+                nativeRoomID = s.id
+                nativeRoomFor = webRid
+                DYLiveModel.log("DDLIVECHAT room-id via=native ms=\(Int(Date().timeIntervalSince(t0) * 1000))")
+                return s.id
+            }
+            DYLiveModel.log("DDLIVECHAT room-id native miss fallback=page")
+        }
         // 页面刚打开时 SSR 状态可能还没写好：能原生直发就多等几轮，别让用户为了一个 id 去等输入框
         let attempts = canSendNatively ? 10 : 1
         for attempt in 0..<attempts {
@@ -883,7 +895,7 @@ struct DYLiveChatOverlay: View {
     @State private var followMemory = DYLiveChatFollowMemory()
     @ObservedObject private var emoji = DYEmojiStore.shared
     @ObservedObject private var badgeImages = DYLiveBadgeImages.shared
-    private static let nameColor = Color(red: 0.6, green: 0.85, blue: 1.0)
+    static let nameColor = Color(red: 0.6, green: 0.85, blue: 1.0)
     private static let giftColor = Color(red: 1.0, green: 0.82, blue: 0.45)
 
     var body: some View {

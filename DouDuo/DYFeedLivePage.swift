@@ -50,11 +50,15 @@ struct DYFeedLivePage: View {
     @State private var restoreTask: Task<Void, Never>?
     @State private var stallTask: Task<Void, Never>?
     @State private var stallRetries = 0
-    /// 环境光跟视频共用设置（关 / 亮 / 中 / 暗 / 很暗）
-    @AppStorage(DYVideoAmbient.key) private var ambientLevel = DYVideoAmbient.defaultLevel
+    /// 黑边填充跟视频共用设置
+    @AppStorage(DYLetterboxFill.key) private var letterboxBlur = DYLetterboxFill.defaultOn
     @Environment(\.appTheme) private var theme
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dyRootRailTab) private var rootRailTab
+    @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
+    /// 概念简洁：转发键位置（全局坐标）和对话框开关
+    @State private var shareAnchor: CGRect = .zero
+    @State private var shareOpen = false
     @Environment(\.horizontalSizeClass) private var hSize
     @Environment(\.verticalSizeClass) private var vSize
     @AppStorage(DYVideoFit.preferenceKey) private var fillWidth = true
@@ -73,13 +77,11 @@ struct DYFeedLivePage: View {
     var body: some View {
         ZStack {
             Color.black
-            // 环境光：画面没铺满（横屏直播 / 竖屏直播在折叠屏外屏）时四周跟着画面颜色变，同视频页
-            if isCurrent, ambientLevel > 0 {
-                DYLiveAmbientBackdrop(controller: warm?.controller ?? player, active: isCurrent,
-                                      dim: DYVideoAmbient.dim, fillWidth: fillWidth)
-                    .id(warm?.roomID ?? "cold")
+            // 黑边填充：画面没铺满（横屏直播 / 竖屏直播在折叠屏外屏）时用直播封面模糊铺底，只处理一次、不截画面
+            if letterboxBlur {
+                DYCoverBackdrop(url: live.cover.flatMap(URL.init(string:)))
                     .allowsHitTesting(false)
-                    .accessibilityIdentifier("douyin.feed.live.ambient")
+                    .accessibilityIdentifier("douyin.feed.live.letterbox.cover")
             }
             if isCurrent {
                 // 预热过（上一条时已在后台连上）就用那一路，划到就有画面；否则现连
@@ -164,22 +166,31 @@ struct DYFeedLivePage: View {
             stallRetries = 0
             start()
         }
-        // 出声权由分页器统一交接（DDAudioFloor）：抬手撤权立刻静音；只有明确的回弹 / 取消才把声音还回来
+        // 离开直播的声音由分页器抬手事件驱动（DDAudioFloor），跟预热开不开无关：
+        // 短视频之间抬手后旧页还响到停住（无缝衔接），直播不行——抬手要从这一间离开就立刻静音，
+        // 不等约 0.22 秒后的停住 / isCurrent 变 false。只有明确的回弹 / 取消才把声音还回来。
         .onReceive(NotificationCenter.default.publisher(for: DDAudioFloor.changed)) { note in
-            guard started, !DYFeedLiveWarm.plain else { return }
+            guard started else { return }
             let phase = note.userInfo?["phase"] as? String
+            let from = note.userInfo?["from"] as? String
             let to = note.userInfo?["to"] as? String
-            // 撤权点名到这一间，或权被提交 / 还给了别的页：立刻静音（不等 isCurrent 变 false）
-            if (phase == DDAudioFloor.Phase.revoke.rawValue && !DDAudioFloor.may(item.id))
-                || (phase != DDAudioFloor.Phase.revoke.rawValue && to != item.id && isCurrent) {
+            let isRevoke = phase == DDAudioFloor.Phase.revoke.rawValue
+            if (isRevoke && (from == item.id || !DDAudioFloor.may(item.id)))
+                || (!isRevoke && to != item.id && isCurrent) {
                 restoreTask?.cancel(); restoreTask = nil
-                DYFeedLiveWarm.silenceNow(warm?.controller ?? player)
-                DYLiveModel.log("DDLIVEAUDIO lift-mute room=\(live.roomID.suffix(6))")
+                let c = warm?.controller ?? player
+                DYFeedLiveWarm.silenceNow(c)
+                // 只静音不够：VLC 的静音是软件音量，只管还没送出去的音频；已经排进系统音频输出的
+                // 几百毫秒照样响完。暂停会当场停掉音频单元并清空这段缓冲，这才是手指一抬就没声。
+                c.pause()
+                DYLiveModel.log("DDLIVEAUDIO lift-mute+pause room=\(live.roomID.suffix(6))")
                 DDAudioFloor.noteRevoked(item.id, engine: "vlc-live")
-            } else if phase == DDAudioFloor.Phase.cancel.rawValue, to == item.id,
-                      isCurrent, !muted, let t = DDAudioFloor.token(item.id) {
-                DYLiveModel.log("DDLIVEAUDIO bounce-unmute room=\(live.roomID.suffix(6)) ep=\(t.epoch)")
-                restoreVolume(warm?.controller ?? player, token: t)
+            } else if phase == DDAudioFloor.Phase.cancel.rawValue, to == item.id, isCurrent, !muted {
+                // 没翻过去（回弹 / 手势取消）：声音还回来
+                DYLiveModel.log("DDLIVEAUDIO bounce-unmute room=\(live.roomID.suffix(6)) ep=\(DDAudioFloor.epoch)")
+                (warm?.controller ?? player).resume()
+                if DYFeedLiveWarm.plain { unmuteSoon(warm?.controller ?? player) }
+                else if let t = DDAudioFloor.token(item.id) { restoreVolume(warm?.controller ?? player, token: t) }
             }
         }
         .onChange(of: muted) { _, m in
@@ -205,6 +216,8 @@ struct DYFeedLivePage: View {
             if let c = await DYLiveEnterClient.stats(webRid: live.webRid) { liveLikes = c.like; liveViewers = c.viewers; liveTotal = c.total }
             else if isCurrent, DYLiveEnterClient.isEnded(webRid: live.webRid) { markEnded() }
         }
+        .modifier(DYConceptLiveShareOverlay(open: $shareOpen, isCurrent: isCurrent, anchor: shareAnchor,
+                                            url: room.webURL, text: shareText))
         .accessibilityIdentifier("douyin.feed.live")
     }
 
@@ -214,7 +227,23 @@ struct DYFeedLivePage: View {
         if menuImmersive {
             return [DYFeedRailEntry(id: item.id, tab: rootRailTab, actions: AnyView(immersiveColumn))]
         }
+        if chromeModeRaw == DDChromeMode.conceptRail.rawValue {
+            return [DYFeedRailEntry(id: item.id, tab: rootRailTab, actions: AnyView(conceptActions))]
+        }
         return [DYFeedRailEntry(id: item.id, tab: rootRailTab, actions: AnyView(railActions))]
+    }
+
+    /// 概念简洁：和视频页同一套按钮列（玻璃胶囊、实心图标），第四格就是转发，位置和视频的转发键一致；不放「更多」
+    private var conceptActions: some View {
+        DYConceptLiveColumn(likes: liveLikes.map(DYFormat.count) ?? "", viewers: liveViewers ?? live.viewers,
+                            total: liveTotal ?? "", tint: fg, enter: enter, share: {
+            DYLiveModel.log("DDFORWARD live share tap open=\(shareOpen)")
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { shareOpen.toggle() }
+        }, anchor: { shareAnchor = $0 })
+    }
+
+    private var shareText: String {
+        live.title.isEmpty ? "\(live.owner) 正在直播" : "\(live.owner) 正在直播：\(live.title)"
     }
 
     /// 沉浸时的按钮列：照视频页按钮列的结构（同样的按钮个数和间距）占位但不显示，
@@ -466,7 +495,7 @@ struct DYFeedLivePage: View {
         c.outputMuted = false
         restoreTask = Task { @MainActor [weak c] in
             for _ in 0..<30 {
-                guard !Task.isCancelled, let c, !muted, started, isCurrent,
+                guard !Task.isCancelled, let c, !muted, started, isCurrent, DDAudioFloor.leaving == nil,
                       UIApplication.shared.applicationState == .active,
                       c === (warm?.controller ?? player) else { return }
                 if let a = c.mediaPlayer.audio {
@@ -517,4 +546,58 @@ final class DYFeedLivePlayerHolder: ObservableObject {
         return p
     }
     func detach() { current = nil }
+}
+
+
+/// 概念简洁：推荐流直播的按钮列。和视频页 conceptColumn 同一套按钮（图标大小、行距、玻璃胶囊都一样），
+/// 本场点赞 / 在看 / 看过 / 转发，转发在第四格，和视频的转发键同一位置；不放「更多」
+// 人数 / 看过两个图标比心形宽（SF Symbols 同字号实测：心 122、两个人 159、眼睛 153），按心形宽度等比收
+struct DYConceptLiveColumn: View {
+    let likes: String
+    let viewers: String
+    let total: String
+    let tint: Color
+    let enter: () -> Void
+    let share: () -> Void
+    let anchor: (CGRect) -> Void
+    @Environment(\.dyConceptRailLayout) private var l
+    var body: some View {
+        VStack(spacing: l.spacing) {
+            DYConceptRailButton(icon: "heart.fill", text: likes, tint: tint, id: "douyin.like", name: "本场点赞",
+                                scale: l.glyph, number: l.number, action: enter)
+            DYConceptRailButton(icon: "person.2.fill", text: viewers, tint: tint, id: "douyin.comments", name: "在看人数",
+                                scale: l.glyph, number: l.number, iconScale: 122.0 / 159.0, action: enter)
+            DYConceptRailButton(icon: "eye.fill", text: total, tint: tint, id: "douyin.collect", name: "本场看过",
+                                scale: l.glyph, number: l.number, iconScale: 122.0 / 153.0, action: enter)
+            DYConceptRailButton(icon: "arrowshape.turn.up.right.fill", text: "转发", tint: tint, id: "douyin.feed.live.share",
+                                name: "转发直播间", scale: l.glyph, number: l.number, action: share)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { anchor($0) }
+        }
+        .padding(.vertical, DYConceptRailLayout.verticalPadding)
+        .frame(width: DYConceptMetrics.width)
+        .ddConceptRailBackground()
+        .frame(width: DYRailCapsule.columnWidth)
+        .themeShadow(.mediaLabel)
+    }
+}
+
+/// 概念简洁直播的转发对话框叠层（拆出来：body 太长时编译器推不动类型）
+private struct DYConceptLiveShareOverlay: ViewModifier {
+    @Binding var open: Bool
+    let isCurrent: Bool
+    let anchor: CGRect
+    let url: URL
+    let text: String
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if open, isCurrent {
+                    DYConceptShareBubble(anchor: anchor, title: "分享直播间", url: url, text: text) {
+                        withAnimation(.easeOut(duration: 0.2)) { open = false }
+                    }
+                    .transition(.scale(scale: 0.1, anchor: .trailing).combined(with: .opacity))
+                }
+            }
+            .onChange(of: isCurrent) { _, c in if !c { open = false } }
+    }
 }

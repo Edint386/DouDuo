@@ -502,6 +502,19 @@ actor DYVideoCache {
         save()
     }
 
+    /// 非推荐流的播放器（搜索结果、作者作品、分享视频等）里出现过的视频：不是推荐流「待看」，
+    /// 下完入库时也要记成已看，否则重启后会被当成启动秒开池，反复塞回推荐最前面。
+    func markListWatched(_ ids: [String]) {
+        var changed = false
+        for id in ids {
+            watchedIDs.insert(id)
+            guard let i = entries.firstIndex(where: { $0.aweme.id == id }), !entries[i].watched else { continue }
+            entries[i].watched = true
+            changed = true
+        }
+        if changed { save() }
+    }
+
     private func stopAutomaticWork() async {
         let pendingJob = job
         let pendingCompletion = longCompletion
@@ -530,8 +543,9 @@ actor DYVideoCache {
         let heads = Self.headFiles()
         let headBytes = heads.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
         let bytes = entries.reduce(headBytes) { $0 + $1.bytes }
-        DYStreamStore.shared.clearAll()
         let removed = DYStorageFiles.removeIfPresent(Self.dir)
+        // stream 在 dd-videos 里面：先删外层再清边下边播，clearAll 会把 stream 目录重新建好
+        DYStreamStore.shared.clearAll()
         entries.removeAll { Self.automaticURL($0.aweme.id) == nil }
         let removedTemporary = DYStorageFiles.removeVideoWork()
         return (removed ? bytes : 0, removed && removedTemporary)
