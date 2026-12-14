@@ -216,7 +216,7 @@ enum DYLiveIM {
     /// 粉丝团成员前面都会多出一条透明黄色长条。
     static let fanBadgeType: UInt64 = 51
     static let fanStripType: UInt64 = 7
-    static let maxBadges = 3
+    static let maxBadges = 4
 
     /// 粉丝团名称缓存：主播 id → 名称。来源是 FansclubMessage 的加入文案
     /// （“恭喜 xx 成为第 N 名<粉丝团名>成员”），普通弹幕消息里不带名称。
