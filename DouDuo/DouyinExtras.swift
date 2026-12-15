@@ -1618,19 +1618,34 @@ struct DYListPlayer: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("offline.library.player")
         } else {
-            ScrollView(.vertical) {
-                DYPagerStack(items: playback.items, currentID: playback.currentID, page: { item in
-                    page(item, insets: insets)
-                })
-                .scrollTargetLayout()
-                .background(DYPagingSpeedBridge(ids: playback.items.map(\.id), currentID: $playback.currentID))
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    DYPagerStack(items: playback.items, currentID: playback.currentID, page: { item in
+                        page(item, insets: insets)
+                    })
+                    .scrollTargetLayout()
+                    .background(DYPagingSpeedBridge(ids: playback.items.map(\.id), currentID: $playback.currentID))
+                }
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $scrollPos, anchor: .center)
+                .onAppear {
+                    scrollPos = playback.currentID
+                    // LazyVStack 首次布局会把 scrollPosition 初值停在第一条；点作者页第二/三个作品时，
+                    // 逻辑 current 已经对，但画面仍显示第一条且不播。首帧后再显式对齐一次。
+                    Task { @MainActor in
+                        await Task.yield()
+                        proxy.scrollTo(playback.currentID, anchor: .center)
+                    }
+                }
+                .task {
+                    try? await Task.sleep(for: .milliseconds(80))
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo(playback.currentID, anchor: .center)
+                }
+                .onChange(of: playback.currentID) { _, new in if scrollPos != new { scrollPos = new } }
+                .scrollIndicators(.hidden)
+                .ignoresSafeArea()
             }
-            .scrollTargetBehavior(.paging)
-            .scrollPosition(id: $scrollPos, anchor: .center)
-            .onAppear { scrollPos = playback.currentID }
-            .onChange(of: playback.currentID) { _, new in if scrollPos != new { scrollPos = new } }
-            .scrollIndicators(.hidden)
-            .ignoresSafeArea()
         }
     }
 
