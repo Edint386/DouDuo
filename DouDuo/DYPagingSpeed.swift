@@ -100,6 +100,9 @@ final class DYPagingSpeedHost: UIView {
         if scroll.isPagingEnabled, scroll.panGestureRecognizer.maximumNumberOfTouches != 1 {
             scroll.panGestureRecognizer.maximumNumberOfTouches = 1
         }
+        // 点状态栏 / 灵动岛的系统「回到顶部」对竖向翻页没意义：直接跳到第一条，不经过停住回调，
+        // 播放权不交接，画面停在一条没起播的黑视频上
+        if scroll.isPagingEnabled, scroll.scrollsToTop { scroll.scrollsToTop = false }
         if proxy?.scroll !== scroll || (proxy != nil && scroll.delegate !== proxy) { detach() }
         guard let duration else { detach(); return }
         if let proxy { proxy.duration = duration; return }
@@ -250,6 +253,11 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
     }
     override func forwardingTarget(for selector: Selector!) -> Any? { original }
 
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+        DYLiveModel.log("DDPAGE scrollToTop blocked off=\(Int(scrollView.contentOffset.y))")
+        return false
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         original?.scrollViewDidScroll?(scrollView)
         if scrollView.isDragging, link == nil { recordSample(scrollView); noteIntent(scrollView) }
@@ -339,6 +347,7 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
             animationDuration = 0.16 + 0.06 * Double(min(remain, 1))
         } else { animationDuration = duration }
         let next = CADisplayLink(target: displayTarget, selector: #selector(DYPagingDisplayTarget.tick(_:)))
+        DDFrameRateCap.apply(to: next)
         link = next; next.add(to: .main, forMode: .common)
         // 不是抬手就起播（那样画面还在往上走就开播了）。
         if let id = targetID, id != currentID() {
@@ -416,6 +425,7 @@ final class DYPagingDelegate: NSObject, UIScrollViewDelegate {
         // 比手滑收尾（0.16–0.22s）慢一点：没有手指带着，要看得出是「滑上来」而不是闪过去
         animationDuration = 0.34
         let next = CADisplayLink(target: displayTarget, selector: #selector(DYPagingDisplayTarget.tick(_:)))
+        DDFrameRateCap.apply(to: next)
         link = next; next.add(to: .main, forMode: .common)
         DYLiveModel.log("DDAUTONEXT slide \(from.suffix(4))→\(to.suffix(4))")
         return true

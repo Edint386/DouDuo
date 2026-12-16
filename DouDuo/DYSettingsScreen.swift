@@ -15,6 +15,10 @@ struct DYSettingsScreen: View {
     @AppStorage(DDChromeMode.key) private var chromeMode = DDChromeMode.classic.rawValue
     @AppStorage(DYConceptMetrics.railGlassKey) private var conceptRailGlass = true
     @AppStorage(DYCameraCutout.key) private var islandRing = true
+    @AppStorage(DYDuoStatusPrefs.outerShowKey) private var outerStatusShown = false
+    @AppStorage(DDFrameRateCap.key) private var cap60 = false
+    @AppStorage(DYDuoStatusPrefs.alignOuterKey) private var alignOuter = false
+    @AppStorage(DYDuoStatusPrefs.alignInnerKey) private var alignInner = true
     @AppStorage(DYLetterboxFill.key) private var letterboxBlur = DYLetterboxFill.defaultOn
     @AppStorage(DYAutoPiP.storageKey) private var autoPiP = false
     @AppStorage(DYLaunchMute.key) private var launchMuted = false
@@ -68,13 +72,40 @@ struct DYSettingsScreen: View {
                             Toggle("按钮胶囊", isOn: $conceptRailGlass).labelsHidden().tint(Color(uiColor: .systemGreen))
                                 .accessibilityIdentifier("settings.conceptRailGlass")
                         }
+                        NavigationLink {
+                            DYConceptNavSlotsScreen()
+                        } label: {
+                            DDSettingRow(icon: "square.grid.3x1.below.line.grid.1x2", tint: DDSettingTint.gray, title: "导航胶囊图标",
+                                         subtitle: "换掉推荐以外的三个图标") { EmptyView() }
+                        }
+                        .accessibilityIdentifier("settings.navSlots")
                     }
+                } header: { Text("界面") }
+
+                Section {
                     DDSettingRow(icon: "circle.dashed", tint: DDSettingTint.gray, title: "灵动岛进度圈",
-                                 subtitle: "沉浸模式播放时，进度绕着灵动岛 / 前摄画一圈彩虹") {
+                                 subtitle: "沉浸模式、概念模式横屏播放时，进度绕着灵动岛 / 前摄画一圈彩虹") {
                         Toggle("灵动岛进度圈", isOn: $islandRing).labelsHidden().tint(Color(uiColor: .systemGreen))
                             .accessibilityIdentifier("settings.islandRing")
                     }
-                } header: { Text("界面") }
+                    if DYDuoMetrics.isDuoHardware {
+                        DDSettingRow(icon: "clock", tint: DDSettingTint.gray, title: "外屏显示时间 / 电池",
+                                     subtitle: outerStatusShown ? "合上用外屏时，播放中也一直显示" : "合上用外屏播放时藏起来，画面更干净") {
+                            Toggle("外屏显示时间 / 电池", isOn: $outerStatusShown).labelsHidden().tint(Color(uiColor: .systemGreen))
+                                .accessibilityIdentifier("settings.duoOuterStatus")
+                        }
+                        DDSettingRow(icon: "iphone.gen3", tint: DDSettingTint.gray, title: "外屏菜单对齐时间 / 电池",
+                                     subtitle: "概念模式：外屏横放时，右侧两根胶囊和系统时间 / 电池那一列对齐") {
+                            Toggle("外屏菜单对齐时间 / 电池", isOn: $alignOuter).labelsHidden().tint(Color(uiColor: .systemGreen))
+                                .accessibilityIdentifier("settings.duoAlignOuter")
+                        }
+                        DDSettingRow(icon: "ipad.landscape", tint: DDSettingTint.gray, title: "内屏菜单对齐时间 / 电池",
+                                     subtitle: "概念模式：展开横放时，右侧两根胶囊和系统时间 / 电池那一列对齐") {
+                            Toggle("内屏菜单对齐时间 / 电池", isOn: $alignInner).labelsHidden().tint(Color(uiColor: .systemGreen))
+                                .accessibilityIdentifier("settings.duoAlignInner")
+                        }
+                    }
+                } header: { Text("灵动岛与时间电池") }
 
                 Section {
                     DDSettingRow(icon: "wifi", tint: DDSettingTint.blue, title: "Wi-Fi 清晰度") {
@@ -100,6 +131,11 @@ struct DYSettingsScreen: View {
                                  subtitle: "没铺满时用封面模糊铺底；关掉为纯黑") {
                         Toggle("黑边填充", isOn: $letterboxBlur).labelsHidden().tint(Color(uiColor: .systemGreen))
                             .accessibilityIdentifier("settings.letterbox")
+                    }
+                    DDSettingRow(icon: "leaf.fill", tint: DDSettingTint.orange, title: "省电帧率",
+                                 subtitle: "划视频的收尾动画最多 60 帧，省电少发热；手指拖动时不受影响") {
+                        Toggle("省电帧率", isOn: $cap60).labelsHidden().tint(Color(uiColor: .systemGreen))
+                            .accessibilityIdentifier("settings.cap60")
                     }
                     DDSettingRow(icon: "speaker.slash.fill", tint: DDSettingTint.orange, title: "打开时默认静音", subtitle: "不打断正在放的音乐") {
                         Toggle("打开时默认静音", isOn: $launchMuted).labelsHidden().tint(Color(uiColor: .systemGreen))

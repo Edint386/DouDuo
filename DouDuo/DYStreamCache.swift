@@ -227,7 +227,14 @@ final class DYStreamEntry: @unchecked Sendable {
         return try? h.read(upToCount: count)
     }
 
-    func write(_ data: Data, at offset: Int64) {
+    /// 写句柄留着复用：以前每 64KB 开关一次文件、再查一次文件在不在，下载线程上约一成 CPU 耗在这
+    private var writer: FileHandle?
+    private static let oldWrite = DDPerfExperiment.off("NEW")
+
+    func closeWriter() { try? writer?.close(); writer = nil }
+
+    private func openWriter() -> FileHandle? {
+        if let writer { return writer }
         let fm = FileManager.default
         if !fm.fileExists(atPath: dataURL.path) {
             // 储存空间页「清理缓存」会把整个 dd-videos（含 stream 子目录）删掉，而 dir 只在启动时建一次：
@@ -236,10 +243,24 @@ final class DYStreamEntry: @unchecked Sendable {
             try? fm.createDirectory(at: DYStreamStore.dir, withIntermediateDirectories: true)
             fm.createFile(atPath: dataURL.path, contents: nil)
         }
-        guard let h = try? FileHandle(forWritingTo: dataURL) else { return }
-        defer { try? h.close() }
-        try? h.seek(toOffset: UInt64(offset))
-        try? h.write(contentsOf: data)
+        writer = try? FileHandle(forWritingTo: dataURL)
+        return writer
+    }
+
+    func write(_ data: Data, at offset: Int64) {
+        guard var h = openWriter() else { return }
+        do {
+            try h.seek(toOffset: UInt64(offset))
+            try h.write(contentsOf: data)
+        } catch {
+            // 文件被清理缓存删掉了：旧句柄失效，重开一次
+            closeWriter()
+            guard let fresh = openWriter() else { return }
+            h = fresh
+            try? h.seek(toOffset: UInt64(offset))
+            try? h.write(contentsOf: data)
+        }
+        if Self.oldWrite { closeWriter() }
         ranges = DYStreamPlan.insert(offset..<(offset + Int64(data.count)), into: ranges)
         fetched += Int64(data.count)
         if mediaStart == nil, let total {
@@ -275,7 +296,7 @@ final class DYStreamStore: @unchecked Sendable {
         return d
     }()
     /// 部分缓存最多留多少条（按最近使用淘汰）
-    static let keep = 30
+    static let keep = 15
 
     private let lock = NSLock()
     private var entries: [String: DYStreamEntry] = [:]
@@ -436,6 +457,20 @@ final class DYStreamStore: @unchecked Sendable {
     }
     private var topUpLogged = Date.distantPast
 
+    /// 当前条缓冲见底（且不是整条已在本地）：非当前条的下载先让路
+    func currentNeedsBandwidth() -> Bool {
+        lock.lock()
+        let id = currentID, ahead = id.flatMap { buffered[$0] }
+        let e = id.flatMap { cid in entries.values.filter { $0.id == cid }.max { $0.lastUsed < $1.lastUsed } }
+        lock.unlock()
+        guard let id else { return false }
+        var complete = DYVideoCache.localURL(id) != nil
+        if !complete, let e { e.lock.lock(); complete = e.complete; e.lock.unlock() }
+        return DYStreamPlan.preloadShouldYield(currentBuffered: ahead, currentComplete: complete)
+    }
+    /// 播放器前面还缓冲着几秒（没报过 / 刚拖过进度 = nil）
+    func bufferedSeconds(_ id: String) -> Double? { lock.lock(); defer { lock.unlock() }; return buffered[id] }
+
     func setBuffered(_ id: String, _ seconds: Double) {
         guard seconds.isFinite else { return }
         lock.lock(); buffered[id] = seconds; lock.unlock()
@@ -465,7 +500,7 @@ final class DYStreamStore: @unchecked Sendable {
     }
 
     /// 边下边播的半截文件最多占多少（超了按最近使用淘汰）
-    static let keepBytes: Int64 = 300 * 1024 * 1024
+    static let keepBytes: Int64 = 150 * 1024 * 1024
 
     /// 清理边下边播目录（启动时 + 每次换条时）。以前这个函数没人调，半截文件一直堆着不删。
     /// 规则：已整条收进正式缓存的、孤儿文件直接删；其余按最近使用留 keep 条且不超过 keepBytes。
@@ -608,6 +643,8 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
         #endif
     }
 
+    /// 正在收数据的视频连接数
+    var liveConnections: Int { lock.lock(); defer { lock.unlock() }; return live.count }
     private func track(_ c: DYChunkStream) { lock.lock(); live[ObjectIdentifier(c)] = c; lock.unlock() }
     private func untrack(_ id: ObjectIdentifier) { lock.lock(); live[id] = nil; lock.unlock() }
 
@@ -879,6 +916,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                 // 只在开头问一次会一直按预热处理——不放开按需那一段，下载也排在预热闸外。
                 let servingCurrent = DYStreamStore.shared.isCurrent(e.id)
                 let servingPriority = DYStreamStore.shared.priority(e.id)
+                let playerBuffered = DYStreamStore.shared.bufferedSeconds(e.id)
                 e.lock.lock()
                 if e.inflight.contains(where: { $0.contains(cursor) }) {
                     e.lock.unlock()
@@ -906,8 +944,9 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                 // preferredForwardBufferDuration 经常被忽略），它会一路往后要。以前这种请求
                 // 被前瞻拦下、park 2 秒再开跳读窗口，日志里就是反复 DDSTREAMPARK。
                 // 播放器真在等这段数据时，先给 1MB（蜂窝 256KB），下一段等播放位置推进再给。
+                // 缓冲还够的时候不放：以前每次都给 1MB，播放器一直往后要，几秒就把整条长视频下完
                 if fetch == nil, cursor < total, !e.ranges.contains(where: { $0.contains(cursor) }),
-                   servingCurrent {
+                   servingCurrent, DYStreamPlan.allowsOnDemandStep(starving: starving, buffered: playerBuffered) {
                     let step: Int64 = DYNetPath.shared.cellular ? 256 * 1024 : 1024 * 1024
                     allowed = max(allowed, min(total, cursor + step))
                     fetch = DYStreamPlan.nextFetch(need: cursor, ranges: e.ranges, total: total, allowed: allowed)
@@ -1008,6 +1047,17 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
         // 是不是当前条每次现查：补货、取文件信息、预热时开的播放器请求都不带优先级，
         // 划到这条之后还按预热排在闸外，这段又已标成「正在下」，播放器只能干等它。
         var level = DYStreamStore.shared.isCurrent(e.id) ? 1 : priority
+        // 当前条缓冲见底时，非当前条（含下一条）的新请求先等，不跟它分带宽；最多等 preloadYieldMax 秒
+        if level < 1 {
+            let yieldT0 = Date()
+            while Date().timeIntervalSince(yieldT0) < DYStreamPlan.preloadYieldMax,
+                  !DYStreamStore.shared.isCurrent(e.id), DYStreamStore.shared.currentNeedsBandwidth() {
+                try await Task.sleep(for: .milliseconds(200))
+            }
+            let held = Date().timeIntervalSince(yieldT0)
+            if held > 1 { DYLiveModel.log("DDSTREAMYIELD \(e.id.suffix(6)) 让当前条 \(Int(held * 1000))ms") }
+            if DYStreamStore.shared.isCurrent(e.id) { level = 1 }
+        }
         var gated = false
         if level < 0.5 {
             while !(await DYStreamGate.shared.tryAcquirePreload()) {
@@ -1100,11 +1150,11 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                     if buf.count >= 64 * 1024 { try flush() }
                 }
                 if !buf.isEmpty { try flush() }
-                e.lock.lock(); e.saveMeta(); e.lock.unlock()
+                e.lock.lock(); e.saveMeta(); e.closeWriter(); e.lock.unlock()
                 DYStreamStore.shared.finishIfComplete(e)
                 return
             } catch {
-                e.lock.lock(); e.saveMeta(); e.lock.unlock()
+                e.lock.lock(); e.saveMeta(); e.closeWriter(); e.lock.unlock()
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 // 回前台作废的旧连接：不换地址、不清跳转结果，直接抛给调用方从「已写到哪」重算再拉
                 // （serve 已经按块喂过播放器，这里原地重下同一段会把重复字节喂进去）

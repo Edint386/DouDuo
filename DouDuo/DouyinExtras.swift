@@ -1658,7 +1658,7 @@ struct DYListPlayer: View {
             onDoubleTap: { toggleLike(item.id, force: true) },
             onComments: { if requireConnection() { showComments.toggle() } },
             onSearch: { if requireConnection() {
-                DYSearchSession.transition { showComments = false; searchSession = DYSearchSession() }
+                DYSearchSession.transition { showComments = false; searchSession = DYSearchSession(context: item) }
             } },
             onAuthor: { if requireConnection() {
                 if presentsAuthor { openAuthor(item.author) } else { onAuthor(item) }
@@ -2149,11 +2149,11 @@ struct DYSearchScreen: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Color.primary.opacity(0.6))
                         .fixedSize().accessibilityHidden(true)
-                    TextField("", text: $state.keyword, prompt: Text("搜索视频").foregroundStyle(Color.primary.opacity(0.45)))
+                    TextField("", text: $state.keyword, prompt: Text(state.hint ?? "搜索视频").foregroundStyle(Color.primary.opacity(0.45)))
                         .foregroundStyle(Color.primary)
                         .focused($focused)
                         .submitLabel(.search)
-                        .onSubmit { run(state.keyword) }
+                        .onSubmit { submit() }
                         .accessibilityIdentifier("douyin.search.field")
                     if !state.keyword.isEmpty {
                         Button { state.keyword = ""; state.lastRun = ""; state.model = nil; focused = true } label: {
@@ -2166,7 +2166,7 @@ struct DYSearchScreen: View {
                 }
                 .padding(.horizontal, 12).frame(height: 38)
                 .background(Capsule().fill(Color.primary.opacity(0.12)))
-                Button("搜索") { run(state.keyword) }.foregroundStyle(Color.primary).font(.subheadline.weight(.semibold))
+                Button("搜索") { submit() }.foregroundStyle(Color.primary).font(.subheadline.weight(.semibold))
                     .accessibilityIdentifier("douyin.search.submit")
                     .fixedSize(horizontal: true, vertical: false)
             }
@@ -2224,6 +2224,14 @@ struct DYSearchScreen: View {
             }
         }
         .background(Color.ddBackground.ignoresSafeArea())
+        .task {
+            // 按点搜索时那条视频猜要搜的词（抖音给这条视频的相关搜索第一个），只放进搜索框当暗字
+            guard state.hint == nil, state.initialQuery.isEmpty, let item = state.context else { return }
+            let words = await bridge.relatedSearch(for: item)
+            guard !Task.isCancelled, let first = words.first else { return }
+            state.hint = first
+            DYLiveModel.log("DDSEARCHHINT \(item.id.suffix(6)) n=\(words.count)")
+        }
         .task {
             guard state.hot.isEmpty else { return }
             #if DEBUG
@@ -2398,6 +2406,12 @@ struct DYSearchScreen: View {
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 24)
+    }
+
+    /// 搜索框空着时，键盘「搜索」和右边「搜索」按钮都搜暗字（按当前视频猜的词）
+    private func submit() {
+        let typed = state.keyword.trimmingCharacters(in: .whitespaces)
+        run(typed.isEmpty ? (state.hint ?? "") : typed)
     }
 
     private func run(_ word: String) {
@@ -2606,6 +2620,8 @@ struct DYMineScreen: View {
             let u = try await bridge.selfProfile()
             user = u; userErr = nil
             Self.cachedUser = u
+            // 作品 / 喜欢列表按 sec_uid 拉：以刚读到的当前账号为准
+            bridge.selfSecCache = u.secUid
             await DYAccountStore.shared.remember(u)   // 登录过的账号存起来，之后可直接切换
         } catch {
             // 有缓存资料时网络抖一下不顶掉页面

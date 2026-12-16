@@ -51,8 +51,8 @@ final class DYLiveOrientation: ObservableObject {
         Self.lock = mask
         landscape = (mask == UIInterfaceOrientationMask.landscape)
         guard let scene = Self.keyScene else { return }
-        // 交还系统时按机型给默认集合：iPad 保留倒置竖屏，和 Info.plist 一致
-        let target = mask ?? (UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown)
+        // 交还系统时先看「更多」里的方向锁，没锁再按机型给默认集合：iPad 保留倒置竖屏，和 Info.plist 一致
+        let target = mask ?? DYOrientationLock.current.mask ?? DYOrientationLock.systemDefault
         // 顺序不能反：先让系统重新询问 supportedInterfaceOrientations，
         // 再请求几何更新。先请求的话会被判成「本页面不允许这个方向」而原地不动。
         scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
@@ -64,10 +64,87 @@ final class DYLiveOrientation: ObservableObject {
 
     /// 当前有 keyWindow 的那个 scene。Duo 展开/折叠可能换 scene，
     /// 只按 foregroundActive 取第一个会把旋转请求发给不再显示的那一个。
-    private static var keyScene: UIWindowScene? {
+    /// （上游方向锁功能需要跨文件访问：可见性按上游放宽，实现保留 custom 的 scene 感知）
+    static var keyScene: UIWindowScene? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let active = scenes.filter { $0.activationState == .foregroundActive }
         return active.first { $0.keyWindow != nil } ?? active.first ?? scenes.first { $0.keyWindow != nil }
+    }
+}
+
+/// 「更多」里的横屏锁：竖屏时点一下转成横屏并锁住；解锁回到跟系统自动横竖屏。记在本机，下次打开照旧。
+/// （横屏时导航胶囊收起，锁定入口只在竖屏的「更多」里；横屏锁住时右下角常驻一颗解锁按钮）
+/// 直播间自己的横竖屏按钮（DYLiveOrientation.lock）优先；离开直播间交还系统时回到这里的设定。
+enum DYOrientationLock: String, CaseIterable, Identifiable {
+    case auto, landscape
+    static let key = "douyin_orientation_lock_v1"
+    static let moreIdentifier = "douyin.quick.orientation"
+    var id: String { rawValue }
+
+    nonisolated static var current: Self {
+        Self(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .auto
+    }
+    /// 不锁时的方向集合：与 Info.plist 一致（iPhone 竖屏 + 左右横屏，iPad 全部）
+    nonisolated static var systemDefault: UIInterfaceOrientationMask {
+        UIDevice.current.userInterfaceIdiom == .pad ? .all : .allButUpsideDown
+    }
+    nonisolated var mask: UIInterfaceOrientationMask? {
+        switch self { case .auto: nil; case .landscape: .landscape }
+    }
+    /// 「更多」里点一下：自动 ⇄ 锁横屏
+    var next: Self { self == .auto ? .landscape : .auto }
+    /// 提示语（切换后弹出）
+    var title: String {
+        switch self { case .auto: "已解锁 · 自动横竖屏"; case .landscape: "已锁定横屏" }
+    }
+    /// 图标格下面的字：开关式，亮起 = 锁着
+    var shortTitle: String { "锁横屏" }
+    var icon: String {
+        switch self { case .auto: "rotate.right"; case .landscape: "lock.rotation" }
+    }
+
+    /// 存下并立即转过去，弹一句提示
+    @MainActor static func set(_ value: Self) {
+        UserDefaults.standard.set(value.rawValue, forKey: key)
+        apply()
+        DYActionHUD.show(value.title, icon: value.icon)
+        DYLiveModel.log("DDORIENT lock=\(value.rawValue)")
+    }
+
+    /// 让系统重新询问支持的方向，再按设定请求旋转。直播间锁着方向时由直播间说了算，这里不动。
+    @MainActor static func apply() {
+        guard DYLiveOrientation.lock == nil, let scene = DYLiveOrientation.keyScene else { return }
+        scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        // 解锁时转回手机实际朝向（锁横屏时竖着拿，解锁就该回竖屏，不能停在横屏等下一次转动）
+        let target = current.mask ?? physicalMask ?? systemDefault
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { error in
+            DYLiveModel.log("DDORIENT fail \(error.localizedDescription)")
+        }
+    }
+
+    /// 手机此刻的物理朝向；平放 / 未知时返回 nil
+    @MainActor private static var physicalMask: UIInterfaceOrientationMask? {
+        let d = UIDevice.current
+        if !d.isGeneratingDeviceOrientationNotifications { d.beginGeneratingDeviceOrientationNotifications() }
+        switch d.orientation {
+        case .portrait: return .portrait
+        case .landscapeLeft: return .landscapeRight   // 设备朝向与界面朝向左右相反
+        case .landscapeRight: return .landscapeLeft
+        default: return nil
+        }
+    }
+}
+
+/// 列表式「更多」菜单（默认 / 简洁 / 极简 / 经典）里的锁定横屏开关
+struct DYOrientationLockMenu: View {
+    @AppStorage(DYOrientationLock.key) private var raw = DYOrientationLock.auto.rawValue
+    private var lock: DYOrientationLock { DYOrientationLock(rawValue: raw) ?? .auto }
+
+    var body: some View {
+        Toggle(isOn: Binding(get: { lock == .landscape }, set: { DYOrientationLock.set($0 ? .landscape : .auto) })) {
+            Label("锁定横屏", systemImage: "lock.rotation")
+        }
+        .accessibilityIdentifier(DYOrientationLock.moreIdentifier)
     }
 }
 
