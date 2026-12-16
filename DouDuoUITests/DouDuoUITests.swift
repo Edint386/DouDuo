@@ -3469,9 +3469,8 @@ final class DouDuoUITests: XCTestCase {
         for id in ["douyin.author.avatar", "douyin.like", "douyin.comments", "douyin.collect", "douyin.share"] {
             XCTAssertFalse(app.buttons[id].firstMatch.exists, "内屏评论打开时完全移除视频互动栏：" + id)
         }
-        let related = app.scrollViews["douyin.comments.relatedSearch"].firstMatch
-        XCTAssertTrue(related.waitForExistence(timeout: 15))
-        XCTAssertLessThan(related.frame.maxY, panel.frame.minY + 100)
+// 上游 21a57a3 已删除评论区相关搜索视图（若上游后续恢复其测试，以恢复版为准）
+        
         XCTAssertEqual(panel.frame.maxX, app.windows.firstMatch.frame.maxX, accuracy: 1, "评论背景延伸到状态栏所在的屏幕右缘")
         XCTAssertLessThanOrEqual(panel.frame.minY, 4)
         XCTAssertGreaterThan(panel.frame.height, app.windows.firstMatch.frame.height * 0.9)
@@ -3848,12 +3847,8 @@ final class DouDuoUITests: XCTestCase {
             let before = closeOnly ? elapsed() : nil
             comment?.tap()
             let list = app.scrollViews["douyin.comments.list"].firstMatch
-            let related = app.scrollViews["douyin.comments.relatedSearch"].firstMatch
             XCTAssertTrue(list.waitForExistence(timeout: 10))
             if !closeOnly {
-                XCTAssertTrue(related.waitForExistence(timeout: 20))
-                // 评论面板四种界面统一经典样式：相关搜索在评论列表上方
-                XCTAssertLessThanOrEqual(related.frame.maxY, list.frame.minY + 2, mode + " 相关搜索应在评论上方")
                 if app.windows.firstMatch.frame.width < 700 {
                     XCTAssertEqual(list.frame.maxX, app.windows.firstMatch.frame.maxX, accuracy: 2, mode + " 评论右边不应留空")
                 }
@@ -3933,13 +3928,9 @@ final class DouDuoUITests: XCTestCase {
             comments?.tap()
             let list = app.scrollViews["douyin.comments.list"].firstMatch
             XCTAssertTrue(list.waitForExistence(timeout: 15))
-            let related = app.scrollViews["douyin.comments.relatedSearch"].firstMatch
-            XCTAssertTrue(related.waitForExistence(timeout: 20))
             let input = app.descendants(matching: .any).matching(identifier: "douyin.comment.input").firstMatch
             XCTAssertTrue(input.isHittable)
-            // 评论四种界面统一用经典样式
-            // 相关搜索在评论列表上方；窄屏贴边占满宽，不在右边留空；打开评论时视频上的按钮收起。
-            XCTAssertLessThanOrEqual(related.frame.maxY, list.frame.minY + 2, mode + " 相关搜索应在评论上方（经典样式）")
+            // 评论四种界面统一用经典样式；窄屏贴边占满宽，不在右边留空；打开评论时视频上的按钮收起。
             if app.windows.firstMatch.frame.width < 700 {
                 XCTAssertEqual(list.frame.maxX, app.windows.firstMatch.frame.maxX, accuracy: 2, mode + " 评论右边不应留空")
                 XCTAssertEqual(list.frame.minX, 0, accuracy: 2)
@@ -4434,9 +4425,6 @@ final class DouDuoUITests: XCTestCase {
                 XCTAssertEqual(panel.frame.width, reference.width, accuracy: 2)
                 XCTAssertEqual(panel.frame.minY, reference.minY, accuracy: 2)
             } else { reference = panel.frame }
-            let related = app.scrollViews["douyin.comments.relatedSearch"].firstMatch
-            XCTAssertTrue(related.waitForExistence(timeout: 15))
-            XCTAssertLessThanOrEqual(related.frame.minY, header.frame.maxY + 1)
             let input = app.descendants(matching: .any).matching(identifier: "douyin.comment.input").firstMatch
             XCTAssertTrue(input.waitForExistence(timeout: 10))
             XCTAssertTrue(input.isHittable, app.debugDescription)
