@@ -36,10 +36,22 @@ check("authorLink 无可跳转时原样输出 label", "} else {\n            lab
 row = re.search(r"private func rowBody\(_ c: DYComment\) -> some View \{.*?\n    \}\n", src, re.S)
 row = row.group(0) if row else ""
 check("头像经 authorLink 包裹", "authorLink(c) {\n                CachedAsyncImage" in row)
-check("昵称经 authorLink 包裹", "authorLink(c) { Text(c.name)" in row)
+check("昵称经 authorLink 包裹", bool(__import__("re").search(r"authorLink\(c\) \{\s*Text\(c\.name\)", row)))
 
 check("没有新增开关（不引入新的 AppStorage 键）",
       not re.search(r"@AppStorage\([^)]*(comment|avatar|author)[^)]*\)", src, re.I))
+
+
+# —— 命中扩边（2026-12-16）：昵称右扩 72pt、展开回复右扩 120pt，负 padding 抵消布局 ——
+hit = re.search(r"authorLink\(c\) \{\s*Text\(c\.name\).*?\.padding\(\.trailing, 72\)\s*\.contentShape\(Rectangle\(\)\)\s*\.padding\(\.trailing, -72\)", src, re.S)
+check("昵称命中右扩 72pt 且负 padding 抵消布局", hit is not None)
+
+rb = re.search(r"private func replyBlock\(_ c: DYComment\) -> some View \{.*?\n    \}\n", src, re.S)
+rb = rb.group(0) if rb else ""
+check("展开回复命中右扩 120pt 且负 padding 抵消布局",
+      ".padding(.trailing, 120)" in rb and ".padding(.trailing, -120)" in rb and ".contentShape(Rectangle())" in rb)
+check("展开回复没有改成整行宽（避免误触下一条头像）",
+      "maxWidth: .infinity" not in rb)
 
 if failures:
     print(f"{len(failures)} 项检查失败")

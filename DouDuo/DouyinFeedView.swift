@@ -6944,7 +6944,14 @@ struct DYCommentPanel: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
-                    authorLink(c) { Text(c.name).font(.caption.weight(.semibold)).lineLimit(1) }
+                    // 昵称命中右扩 72pt（≈评论文字区中线附近，真机调过）：视觉布局用负 padding 抵消，
+                    // 只扩大触控区；缝隙点按从「回复这条」变成「进作者主页」。
+                    authorLink(c) {
+                        Text(c.name).font(.caption.weight(.semibold)).lineLimit(1)
+                            .padding(.trailing, 72)
+                            .contentShape(Rectangle())
+                            .padding(.trailing, -72)
+                    }
                     if isVideoAuthor(c) {
                         Text("作者").font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.white)
@@ -7041,6 +7048,10 @@ struct DYCommentPanel: View {
                         if replyLoading.contains(c.id) { ProgressView().controlSize(.mini) }
                     }
                     .font(.caption.weight(.medium)).foregroundStyle(.themeTextSecondary)
+                    // 命中右扩 120pt（≈外屏中线，真机调过）：右手持机拇指可达；负 padding 抵消布局，视觉不变。
+                    .padding(.trailing, 120)
+                    .contentShape(Rectangle())
+                    .padding(.trailing, -120)
                 }
                 .buttonStyle(.plain)
                 // 和上方回复拉开距离，避免误点到回复评论
