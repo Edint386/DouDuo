@@ -693,11 +693,18 @@ private struct DYEdgeBottomPanel<Panel: View>: View {
 
     var body: some View {
         GeometryReader { geo in
-            let panelHeight: CGFloat = switch kind {
+            // 半折叠桌面姿态（上下分）：面板不超过下半屏，单手拇指在下半屏就够得到（2026-12 用户要求）
+            let foldPane: CGRect? = {
+                guard kind != .comments, DYDuoMetrics.foldIsActive(geo),
+                      let hinge = DYDuoMetrics.hingeSplit(geo), !hinge.book else { return nil }
+                return hinge.panel
+            }()
+            let uncapped: CGFloat = switch kind {
             case .comments: min(geo.size.height, (geo.size.height + geo.safeAreaInsets.bottom) * 0.62)
             case .options: min(geo.size.height * 0.78, contentHeight ?? 320)
             case .share: min(geo.size.height, contentHeight ?? DDTheme.shareSheetHeight)
             }
+            let panelHeight: CGFloat = foldPane.map { min(uncapped, $0.height) } ?? uncapped
             let halfWidth = kind != .comments && geo.size.width >= DYDuoMetrics.legacyWideMin
             let panelWidth = halfWidth ? geo.size.width / 2 : geo.size.width
             // 宽屏下半屏宽面板水平居中，随横竖屏切换重新计算。

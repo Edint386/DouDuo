@@ -78,11 +78,21 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                             .padding(.trailing, layout.trailingInset)
                     } else if let cur = aweme {
                         DYCommentPanel(bridge: bridge, aweme: cur,
-                                       onClose: layout.resident && !showsCaption ? nil : { showComments = false },
+                                       onClose: showsCaption ? nil : {
+                            if layout.resident {
+                                // 半折叠关闭 ≠ 撤掉评论：最小化成触控板，视频按钮栏的评论键随时叫回来
+                                padTimer?.cancel()
+                                withAnimation(.easeInOut(duration: 0.25)) { padShown = true }
+                            } else {
+                                showComments = false
+                            }
+                        },
                                        fillsPane: true,
                                        trailingInset: horizontalCommentStatus ? geo.safeAreaInsets.trailing : layout.trailingInset,
                                        horizontalStatus: horizontalCommentStatus)
                             .id(cur.id)
+                            // 半折叠上下分：顶部让给常驻的作者信息条（约 62pt）
+                            .padding(.top, padLayout && !liveHere && !showsCaption ? 62 : 0)
                             .opacity(padActive ? 0 : 1)
                             .allowsHitTesting(!padActive)
                             .background(DYTouchSniffer { lastTouch = Date() })
@@ -94,15 +104,21 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                 .padding(.top, !DYDuoMetrics.isDuoHardware && layout.sideBySide ? DYDuoMetrics.windowSafeTop : 0)
                 .frame(width: layout.paneSize.width, height: layout.paneSize.height)
                 .clipped()
+                // 半折叠上下分：作者信息条常驻面板顶部（在触控板之上；直播间没有作品标题，不画）
+                .overlay(alignment: .top) {
+                    if padLayout, !liveHere, let cur = aweme, !showsCaption {
+                        DYHalfFoldInfoStrip(aweme: cur)
+                            .background(.ultraThinMaterial.opacity(0.92))
+                    }
+                }
                 // 触控板压在评论上面、倒影下面：桌面倒影照样投在黑底上（不重复挂第二层投光）
                 .overlay {
                     if padActive {
                         DYTouchpadPane(onTap: {
                             if liveHere { DYLiveModel.log("DDTOUCHPAD tap → 进直播间"); onLiveTap?(); return }
-                            withAnimation(.easeInOut(duration: 0.25)) { padShown = false }
-                            lastTouch = Date()
-                            armPad()
-                        }, onPage: onPage, hint: liveHere ? "轻点进入直播间" : nil)
+                            // 单击 = 暂停/播放（2026-12 用户实测改）；回评论走右侧按钮栏的评论键
+                            DYTouchpadLink.shared.player?.togglePlay()
+                        }, onPage: onPage, hint: liveHere ? "轻点进入直播间" : nil, danmakuTopInset: liveHere ? 16 : 68)
                         .transition(.opacity)
                     }
                 }
@@ -138,6 +154,28 @@ struct DYCommentStage<Feed: View, Author: View>: View {
             DYLiveModel.log("DDTOUCHPAD layout=\(on ? "半折叠上下分" : "其他")")
             padTimer?.cancel()
             padShown = on
+        }
+        // 评论键在 feed 层：把「叫回评论」和当前状态共享出去（关闭按钮=最小化后的闭环）
+        .onChange(of: padActive, initial: true) { _, active in
+            DYHalfFoldPad.shared.engaged = active
+            DYHalfFoldPad.shared.reopen = {
+                withAnimation(.easeInOut(duration: 0.25)) { padShown = false }
+                lastTouch = Date()
+                armPad()
+            }
+        }
+        .onChange(of: padLayout, initial: true) { _, on in
+            DYHalfFoldPad.shared.padLayoutLive = on
+            DYHalfFoldPad.shared.minimize = on ? {
+                padTimer?.cancel()
+                withAnimation(.easeInOut(duration: 0.25)) { padShown = true }
+            } : {}
+        }
+        .onDisappear {
+            DYHalfFoldPad.shared.engaged = false
+            DYHalfFoldPad.shared.padLayoutLive = false
+            DYHalfFoldPad.shared.reopen = {}
+            DYHalfFoldPad.shared.minimize = {}
         }
         // 从直播间划回视频：保持触控板
         .onChange(of: liveHere) { _, live in
@@ -237,5 +275,52 @@ private struct DDPaneClipShape: Shape {
     let on: Bool
     func path(in rect: CGRect) -> Path {
         Path(rect.insetBy(dx: on ? 0 : -200, dy: -200))
+    }
+}
+
+/// 半折叠下半屏顶部的作者信息条（2026-12 用户要求）：头像昵称 + 标题一行 + 播放进度。
+/// 评论打开和触控板状态都常驻；头像/昵称点击进作者主页（复用评论作者环境键）。
+private struct DYHalfFoldInfoStrip: View {
+    let aweme: DYAweme
+    @Environment(\.dyOpenCommentAuthor) private var openAuthor
+    @ObservedObject private var railProgress = DDRailProgress.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    if let sec = aweme.author.secUid, !sec.isEmpty { openAuthor?(aweme.author) }
+                } label: {
+                    HStack(spacing: 8) {
+                        CachedAsyncImage(url: aweme.author.avatar.flatMap(URL.init(string:))) { img in
+                            img.resizable().scaledToFill()
+                        } placeholder: { Color.primary.opacity(0.12) }
+                        .frame(width: 26, height: 26).clipShape(Circle())
+                        Text("@" + aweme.author.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                            .foregroundStyle(.themeTextPrimary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("douyin.halffold.author")
+                Spacer(minLength: 0)
+            }
+            if !aweme.desc.isEmpty {
+                Text(aweme.desc).font(.caption).foregroundStyle(.themeTextSecondary).lineLimit(1)
+                    .accessibilityIdentifier("douyin.halffold.title")
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.12))
+                    Capsule().fill(Color.white.opacity(0.75))
+                        .frame(width: max(0, geo.size.width * railProgress.fraction))
+                }
+            }
+            .frame(height: 2.5)
+            .accessibilityIdentifier("douyin.halffold.progress")
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

@@ -4,7 +4,7 @@ import UIKit
 // 竖屏半折叠（桌面姿态）下半屏：评论 ⇄ 触控板。
 // - 划到视频先是评论；评论区 4 秒没人碰（没在打字）就淡成触控板，之后一直保持，换视频也不闪回评论
 // - 触控板：纯黑底 + 四角取景框，弹幕从视频挪到这里飘
-// - 单击：回到评论（再 4 秒没动又变回触控板）
+// - 单击：暂停/播放（评论从右侧按钮栏的评论键回来；再 4 秒没动又变回触控板）
 // - 上下滑：下一条 / 上一条；左右拖：快进快退（预览在上方视频里）；长按：2 倍速，按住下滑锁定、上滑取消
 
 /// 当前在播的那一条把操作交给触控板（播放器每次成为当前条时挂上，离开时摘下）
@@ -19,6 +19,9 @@ final class DYTouchpadLink {
         var boost: (Bool) -> Void
         var lockBoost: () -> Void
         var unlockBoost: () -> Void
+        /// 单击暂停/播放（2026-12：原来单击是回评论，用户实测改为暂停更符合预期）
+        var togglePlay: () -> Void = {}
+        var isPlaying: () -> Bool = { true }
     }
     private(set) var player: Player?
     func attach(_ p: Player) { player = p }
@@ -41,6 +44,21 @@ final class DYTouchpadDanmaku: ObservableObject {
         guard owner == o else { return }
         owner = nil; items = []
     }
+}
+
+/// 半折叠下半屏「评论最小化成触控板」的共享状态：
+/// DYCommentStage 写入，feed 的评论键读——最小化时点评论键是「叫回评论」而不是 toggle 卸载评论。
+@MainActor
+final class DYHalfFoldPad {
+    static let shared = DYHalfFoldPad()
+    /// 下半屏正显示触控板（评论最小化或超时）
+    @Published var engaged = false
+    /// 当前是否处在「评论可最小化」的半折叠上下分布局里
+    var padLayoutLive = false
+    /// 由 DYCommentStage 注入：把评论叫回来
+    var reopen: () -> Void = {}
+    /// 由 DYCommentStage 注入：把打开的评论最小化成触控板（rail 评论键的反向闭环）
+    var minimize: () -> Void = {}
 }
 
 /// 评论区正在写回复（选了回复对象或有草稿）：触控板先别出来
@@ -70,7 +88,10 @@ struct DYTouchpadPane: View {
     var onPage: ((Int) -> Void)?
     /// 底部小字提示（直播间：「轻点进入直播间」）
     var hint: String? = nil
+    /// 弹幕区顶部让位（半折叠信息条盖在触控板上沿时）
+    var danmakuTopInset: CGFloat = 16
     @ObservedObject private var dm = DYTouchpadDanmaku.shared
+    @State private var visibility = DYPlaybackVisibility.shared
     @GestureState private var holding = false
     @State private var boostOn = false
     @State private var lockDone = false
@@ -78,12 +99,14 @@ struct DYTouchpadPane: View {
     @State private var axis: Axis?
     @State private var seeking = false
 
+    private var paused: Bool { visibility.paused }
+
     var body: some View {
         GeometryReader { g in
             ZStack {
                 Color.black
                 if !dm.items.isEmpty {
-                    DYTouchpadDanmakuLayer(items: dm.items, clock: dm.clock)
+                    DYTouchpadDanmakuLayer(items: dm.items, clock: dm.clock, topInset: danmakuTopInset)
                         .accessibilityElement()
                         .accessibilityIdentifier("douyin.touchpad.danmaku")
                         .accessibilityValue("\(dm.items.count)")
@@ -91,6 +114,11 @@ struct DYTouchpadPane: View {
                 DYCornerBrackets()
                     .padding(.horizontal, 20).padding(.vertical, 18)
                     .allowsHitTesting(false)
+                if paused {
+                    Image(systemName: "play.fill").font(.system(size: 34)).foregroundStyle(.white.opacity(0.4))
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("douyin.touchpad.paused")
+                }
                 if let hint {
                     Text(hint).font(.footnote).foregroundStyle(Color.white.opacity(0.45))
                         .frame(maxHeight: .infinity, alignment: .bottom)
@@ -176,6 +204,7 @@ struct DYTouchpadPane: View {
 private struct DYTouchpadDanmakuLayer: View {
     let items: [DYDanmaku]
     let clock: DYDanmakuClock
+    var topInset: CGFloat = 16
     private let deduplicate = DYDanmakuPolicy.deduplicate
     @AppStorage(DYDanmakuPolicy.densityKey) private var densityRaw = DYDanmakuPolicy.Density.standard.rawValue
     @AppStorage(DYDanmakuStyle.fontSizeKey) private var fontSizeSetting = DYDanmakuStyle.defaultFontSize
@@ -183,7 +212,7 @@ private struct DYTouchpadDanmakuLayer: View {
     var body: some View {
         GeometryReader { g in
             let density = DYDanmakuPolicy.Density(rawValue: densityRaw) ?? .standard
-            let top: CGFloat = 16
+            let top = topInset
             let height = max(0, g.size.height - 40 - top)
             let cap = [3, 5, 8][min(max(density.rawValue, 0), 2)]
             let lanes = min(cap, Int(height / DYDanmakuStyle.laneHeight))

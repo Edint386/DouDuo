@@ -2704,7 +2704,10 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             if !showComments, tab == .follow { followCommentItem = DYTwoFingerCurrentVideo.video }
             guard commentItem != nil else { return }
             authorTarget = nil
-            withAnimation(.snappy) { showComments.toggle() }
+            let pad = DYHalfFoldPad.shared
+            if pad.engaged { pad.reopen() }
+            else if pad.padLayoutLive, showComments { pad.minimize() }
+            else { withAnimation(.snappy) { showComments.toggle() } }
         case .switchTab(let t):
             showComments = false
             tapChannel(t, switchTab: selectTab)
@@ -3383,7 +3386,12 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                            onLike: { toggleLike(item.id, force: nil) },
                            onCollect: { toggleCollect(item.id) },
                            onDoubleTap: { toggleLike(item.id, force: true) },
-                           onComments: { withAnimation(.snappy) { showComments.toggle() } },
+                           onComments: {
+                               let pad = DYHalfFoldPad.shared
+                               if pad.engaged { pad.reopen() }
+                               else if pad.padLayoutLive, showComments { pad.minimize() }
+                               else { withAnimation(.snappy) { showComments.toggle() } }
+                           },
                            onSearch: { openSearch() },
                            onAuthor: { authorTarget = item.author },
                            onSavePosition: { resume[item.id] = $0; saveSession() },

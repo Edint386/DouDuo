@@ -1115,7 +1115,9 @@ struct PlayerPage: View {
     }
 
     private func pushRailProgress() {
-        guard isActive, progressOnRail || DYImmersiveState.shared.on else { return }
+        // 半折叠信息条、rail 进度环、沉浸进度都用这份数据；推送本身有 0.5% 节流，
+        // 订阅只在小组件上，不会拖着整屏重算（3128 行的卡顿教训是订阅位置，不是推送本身）
+        guard isActive else { return }
         let pos = seeking ? seekPreview : current
         DDRailProgress.shared.update(id: id, fraction: duration > 0 ? pos / duration : 0, seeking: seeking)
     }
@@ -1242,7 +1244,9 @@ struct PlayerPage: View {
                               seekEnded: { endSeekGesture() },
                               boost: { handleLongPress($0) },
                               lockBoost: { lockedBoost = true },
-                              unlockBoost: { unlockBoost() }))
+                              unlockBoost: { unlockBoost() },
+                              togglePlay: { [self] in togglePlay() },
+                              isPlaying: { [self] in isPlaying }))
         }
         if touchpadEngaged, !cleanScreen {
             DYTouchpadDanmaku.shared.publish(owner: playbackID, items: danmaku, clock: dmClock)
