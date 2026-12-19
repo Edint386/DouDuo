@@ -35,3 +35,5 @@ Local.xcconfig
 task_plan.md
 findings.md
 progress.md
+Vendor/VLCKit/*.tar.xz
+Vendor/VLCKit/MobileVLCKit-binary/

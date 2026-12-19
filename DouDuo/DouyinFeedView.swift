@@ -428,10 +428,19 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         return try await context.call(body, args: args, attempts: 1)
     }
 
+    // WebKit 在后台回收页面后可以自行载入新文档，未必经过 reload()。
+    // 仅在新文档实际替换旧页面时失效，取消导航不影响仍在使用的页面。
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard startURL.host == "www.douyin.com" else { return }
+        ready = false
+        markSignPending()
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let gen = signGen
         // 安全 SDK 在 load 之后还要初始化一小会儿
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-            guard let self else { return }
+            guard let self, self.signGen == gen else { return }
             self.ready = true
             self.pageFailCount = 0
             self.releaseReadyWaiters()
@@ -448,10 +457,12 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
                     }
                 }
                 #endif
-                let gen = self.signGen
+                guard gen == self.signGen else { return }
                 let hooked = await self.waitWriteHooks(seconds: 10)
+                guard gen == self.signGen else { return }
                 let state = await self.writeHookState()
                 if hooked { await self.finishSigning(gen: gen) }
+                guard gen == self.signGen else { return }
                 self.web.evaluateJavaScript(Self.quietPageJS) { r, _ in
                     DYLiveModel.log("DDQUIET \(r.map { String(describing: $0) } ?? "nil") hooked=\(hooked) \(state) \(self.startURL.host ?? "")")
                 }
@@ -500,7 +511,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
 
     /// 签名 SDK 挂好后，再等本页登录凭证刷新完（最多 12 秒，没等到也放行并记日志）
     private func finishSigning(gen: Int) async {
-        guard startURL.host == "www.douyin.com", gen == signGen, !signReady else { return }
+        guard startURL.host == "www.douyin.com", ready, gen == signGen, !signReady else { return }
         let t0 = Date()
         var beat = false
         while Date().timeIntervalSince(t0) < 12, gen == signGen {
@@ -2012,10 +2023,14 @@ final class DYFeedModel: ObservableObject {
         defer { loading = false }
         let epoch = offlineEpoch
         let want = 6
+        // 列表是空的（冷启动 / 下拉刷新）：先拿到能播的第一条就返回让它起播，剩下的由划动时的补拉接上；
+        // 否则要凑满 6 条、竖横比例还要对上，接口连着几页没竖屏时要白等好几页（每页约 2 秒）
+        let firstScreen = items.isEmpty
+        let enough = firstScreen ? 1 : want
         var added = fill(want)
         do {
             var pages = 0
-            while added < want && pages < 8 && (hasMore || items.isEmpty) {
+            while added < enough && pages < 8 && (hasMore || items.isEmpty) {
                 let r = try await bridge.fetchFeed()
                 guard !Task.isCancelled, !offlinePlayback, epoch == offlineEpoch else { return }
                 pages += 1
@@ -2029,6 +2044,8 @@ final class DYFeedModel: ObservableObject {
                 pool.append(contentsOf: fresh)
                 hasMore = r.hasMore || !r.items.isEmpty
                 added += fill(want - added)
+                // 首屏这一页比例凑不上（全是横屏）也先按原顺序放进来，别为了比例让用户干等
+                if firstScreen, added == 0, !landscapeOnlyActive { added += fill(want, relaxed: true) }
             }
             // 竖横凑不齐（如接口连着几页没竖屏）时按原顺序补，横屏限定不放宽
             if added == 0, !landscapeOnlyActive { added += fill(want, relaxed: true) }
@@ -3727,13 +3744,9 @@ struct DYVideoPage: View {
         .modifier(DYForwardFeedbackPresentation(bottomInset: insets.bottom, isCurrent: isCurrent))
         .onAppear {
             if isCurrent { DYTwoFingerCurrentVideo.author = item.author; DYTwoFingerCurrentVideo.video = item }
-            if isCurrent, bridge != nil { DYForwardWebModel.cachedNative.preload(item.webURL) }
         }
         .onChange(of: isCurrent) { _, on in
             if on { DYTwoFingerCurrentVideo.author = item.author; DYTwoFingerCurrentVideo.video = item }
-            // 转发朋友提前备好：停在这条 3 秒后后台把官网分享页和朋友名单准备好，点转发直接出
-            if on, bridge != nil { DYForwardWebModel.cachedNative.preload(item.webURL) }
-            else if !on { DYForwardWebModel.cachedNative.cancelPreload(item.webURL) }
         }
     }
 }
