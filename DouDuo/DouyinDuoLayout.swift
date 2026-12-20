@@ -789,6 +789,8 @@ struct DYCommentPaneMetrics {
         resident = allowsResident && DYDuoMetrics.foldIsActive(geo)
         if resident, let hinge = DYDuoMetrics.videoCommentPanes(geo) {
             sideBySide = hinge.book
+            // 上游语义：折痕激活就常驻面板，不跟随 showComments。
+            // 书本式直接显示评论区；上下半折叠则由触控板盖在评论上方。
             showsPane = true
             videoSize = hinge.video.size
             // The hinge panes are measured inside the navigation safe area.

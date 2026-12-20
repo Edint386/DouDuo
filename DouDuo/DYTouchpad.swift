@@ -91,15 +91,12 @@ struct DYTouchpadPane: View {
     /// 弹幕区顶部让位（半折叠信息条盖在触控板上沿时）
     var danmakuTopInset: CGFloat = 16
     @ObservedObject private var dm = DYTouchpadDanmaku.shared
-    @State private var visibility = DYPlaybackVisibility.shared
     @GestureState private var holding = false
     @State private var boostOn = false
     @State private var lockDone = false
     @State private var lastBoostEnd = Date.distantPast
     @State private var axis: Axis?
     @State private var seeking = false
-
-    private var paused: Bool { visibility.paused }
 
     var body: some View {
         GeometryReader { g in
@@ -114,11 +111,6 @@ struct DYTouchpadPane: View {
                 DYCornerBrackets()
                     .padding(.horizontal, 20).padding(.vertical, 18)
                     .allowsHitTesting(false)
-                if paused {
-                    Image(systemName: "play.fill").font(.system(size: 34)).foregroundStyle(.white.opacity(0.4))
-                        .allowsHitTesting(false)
-                        .accessibilityIdentifier("douyin.touchpad.paused")
-                }
                 if let hint {
                     Text(hint).font(.footnote).foregroundStyle(Color.white.opacity(0.45))
                         .frame(maxHeight: .infinity, alignment: .bottom)

@@ -1161,19 +1161,21 @@ struct PlayerPage: View {
 
     /// 长按加速开始/结束。手势层和右侧按钮（DYBoostControl）共用。
     private func handleLongPress(_ pressing: Bool) {
-
         if let v = vlc {
-            if pressing { v.setRate(2); rateBoost = true } else if rateBoost { v.setRate(Float(effectiveRate)); rateBoost = false }
+            let target: Float = pressing ? 2 : Float(effectiveRate)
+            if pressing { rateBoost = true } else if rateBoost { rateBoost = false }
+            v.setRate(target)
+            dmClock.userToggle(v.current, playing: v.isPlaying, rate: Double(target))
             return
         }
         guard let p = player else { return }
         DYBoostProbe.begin(pressing ? "on" : "off", mode: "\(seamAudio.mode)", player: p)
         // 之后这一条留在引擎上，松手/再按都是 0ms 变速。所以这里统一走 seamAudio.setRate，不再直接调 AVPlayer.softRate。
-        if pressing { rateBoost = true; seamAudio.setRate(2) }
-        else if rateBoost {
-            rateBoost = false
-            if isPlaying { seamAudio.setRate(Float(effectiveRate)) } else { seamAudio.pause() }
-        }
+        let target: Double = pressing ? 2 : Double(effectiveRate)
+        if pressing { rateBoost = true } else if rateBoost { rateBoost = false }
+        if isPlaying { seamAudio.setRate(Float(target)) } else { seamAudio.pause() }
+        let pos = seamAudio.currentMediaTime ?? p.currentTime().seconds ?? current
+        dmClock.userToggle(pos, playing: isPlaying, rate: target)
     }
 
     // MARK: 手势（视频区和半折叠触控板共用）

@@ -77,16 +77,13 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                         author()
                             .padding(.trailing, layout.trailingInset)
                     } else if let cur = aweme {
+                        let closeComments: (() -> Void)? = showsCaption ? nil : (padLayout ? {
+                            // 半折叠关闭 ≠ 撤掉评论：最小化成触控板，视频按钮栏的评论键随时叫回来
+                            padTimer?.cancel()
+                            withAnimation(.easeInOut(duration: 0.25)) { padShown = true }
+                        } : { showComments = false })
                         DYCommentPanel(bridge: bridge, aweme: cur,
-                                       onClose: showsCaption ? nil : {
-                            if layout.resident {
-                                // 半折叠关闭 ≠ 撤掉评论：最小化成触控板，视频按钮栏的评论键随时叫回来
-                                padTimer?.cancel()
-                                withAnimation(.easeInOut(duration: 0.25)) { padShown = true }
-                            } else {
-                                showComments = false
-                            }
-                        },
+                                       onClose: closeComments,
                                        fillsPane: true,
                                        trailingInset: horizontalCommentStatus ? geo.safeAreaInsets.trailing : layout.trailingInset,
                                        horizontalStatus: horizontalCommentStatus)
