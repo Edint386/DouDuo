@@ -196,15 +196,27 @@ final class DYKeyboardInputState: ObservableObject {
         func height(_ note: Notification) -> CGFloat {
             (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)?.height ?? 0
         }
+        /// 半折叠键盘排查：每次键盘通知记一行（结束帧 + 当前有没有输入框是第一响应者）
+        func trace(_ name: String, _ note: Notification) {
+            let f = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect) ?? .zero
+            let editing = MainActor.assumeIsolated { DYKeyboardInputState.isEditingText() }
+            DYLiveModel.log("DDKB \(name) end=\(Int(f.minY))-\(Int(f.maxY)) h=\(Int(f.height)) editing=\(editing ? 1 : 0)")
+        }
         observers = [
             nc.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { note in
+                trace("willShow", note)
                 apply(height(note) > 0)
             },
             // 第三方键盘 / 分屏键盘常见只发 changeFrame，不发 willHide
             nc.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { note in
+                trace("willChange", note)
                 apply(height(note) > 0)
             },
-            nc.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { _ in
+            nc.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { note in
+                trace("willHide", note)
+            },
+            nc.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { note in
+                trace("didHide", note)
                 apply(false)
             },
             nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
@@ -789,6 +801,9 @@ struct DYCommentPaneMetrics {
     let resident: Bool
     let sideBySide: Bool
     let showsPane: Bool
+    /// 竖屏半折叠弹出键盘：系统把 App 压到键盘上方（上半屏），折痕不在可布局区里。
+    /// 这时按「小电脑」排：左视频、右评论，视频只在键盘上方区域内居中。
+    let keyboardSplit: Bool
     let videoSize: CGSize
     let paneSize: CGSize
     let paneOrigin: CGPoint
@@ -800,6 +815,7 @@ struct DYCommentPaneMetrics {
         resident = allowsResident && DYDuoMetrics.foldIsActive(geo)
         if resident, let hinge = DYDuoMetrics.videoCommentPanes(geo) {
             sideBySide = hinge.book
+            keyboardSplit = false
             // 上游语义：折痕激活就常驻面板，不跟随 showComments。
             // 书本式直接显示评论区；上下半折叠则由触控板盖在评论上方。
             showsPane = true
@@ -825,6 +841,10 @@ struct DYCommentPaneMetrics {
             return
         }
         let tableFold = resident && w <= h
+        // 物理上仍是竖屏（可布局高度 + 底部安全区 > 宽），只是键盘把可布局区压成了矮宽条。
+        // 真机：平时 669x917 safeB=34，弹键盘 669x455 safeB=495。
+        let portraitHeight = h + geo.safeAreaInsets.bottom
+        keyboardSplit = resident && w > h && portraitHeight > w
         sideBySide = keepsSideBySide || w >= DYDuoMetrics.legacyWideMin || (resident && w > h)
         showsPane = resident || (sideBySide && isPresented)
         // Preserve v1.3.11's comment width. Author panes still split in half.
@@ -832,6 +852,9 @@ struct DYCommentPaneMetrics {
         if showsPane && sideBySide {
             if let paneFraction {
                 paneW = max(0, (w + geo.safeAreaInsets.trailing) * paneFraction - geo.safeAreaInsets.trailing)
+            } else if keyboardSplit {
+                // 和横屏呼出评论区同比例：横屏宽 = 竖屏高，评论栏 min(380, 宽 × 0.42)
+                paneW = w * min(380, portraitHeight * 0.42) / portraitHeight
             } else {
                 paneW = resident ? w * 0.45 : min(380, w * 0.42)
             }

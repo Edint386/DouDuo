@@ -1182,8 +1182,15 @@ struct PlayerPage: View {
 
     private func unlockBoost() {
         lockedBoost = false; rateBoost = false
-        if let v = vlc { v.setRate(Float(liveRate)) }
-        else if isPlaying { seamAudio.setRate(Float(liveRate)) } else { seamAudio.pause() }
+        let target = Double(liveRate)
+        if let v = vlc {
+            v.setRate(Float(liveRate))
+            dmClock.userToggle(v.current, playing: v.isPlaying, rate: target)
+        } else {
+            if isPlaying { seamAudio.setRate(Float(liveRate)) } else { seamAudio.pause() }
+            let pos = seamAudio.currentMediaTime ?? player?.currentTime().seconds ?? current
+            dmClock.userToggle(pos, playing: isPlaying, rate: target)
+        }
     }
 
     private func beginSeekGesture() {

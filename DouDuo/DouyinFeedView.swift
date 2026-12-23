@@ -2791,7 +2791,11 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                              onAuthor: { a in authorTarget = a.author },
                              onLogin: { showAppLogin = true },
                              onToast: { showToast($0) }, onComments: { item in
-                                 followCommentItem = item; showComments = true
+                                 followCommentItem = item
+                                 let pad = DYHalfFoldPad.shared
+                                 if pad.engaged { pad.reopen() }
+                                 else if pad.padLayoutLive, showComments { pad.minimize() }
+                                 else { showComments = true }
                              },
                              retainedList: followList,
                              preservedSelection: $followCurrentID)
@@ -4499,7 +4503,10 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         case .toggleComments:
             guard tab != .live, commentAweme != nil else { return }
             authorTarget = nil
-            withAnimation(.snappy) { showComments.toggle() }
+            let pad = DYHalfFoldPad.shared
+            if pad.engaged { pad.reopen() }
+            else if pad.padLayoutLive, showComments { pad.minimize() }
+            else { withAnimation(.snappy) { showComments.toggle() } }
         case .switchTab(let t):
             selectTab(t)
         case .none: break
@@ -4857,7 +4864,13 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                            onLike: { toggleLike(item.id, force: nil) },
                            onCollect: { toggleCollect(item.id) },
                            onDoubleTap: { toggleLike(item.id, force: true) },
-                           onComments: { authorTarget = nil; showComments.toggle() },
+                           onComments: {
+                               authorTarget = nil
+                               let pad = DYHalfFoldPad.shared
+                               if pad.engaged { pad.reopen() }
+                               else if pad.padLayoutLive, showComments { pad.minimize() }
+                               else { showComments.toggle() }
+                           },
                            onAuthor: { showComments = false; authorTarget = item.author },
                            onSavePosition: { resume[item.id] = $0; saveSession() },
                            preloader: preloader,
@@ -6156,6 +6169,11 @@ struct DYCommentPanel: View {
         if #available(iOS 27.1, *) { return true }
         return false
     }
+    /// 铺满整栏（fillsPane）时的面板底色。半折叠弹键盘时 DYCommentStage 垫键盘上方的空带也用它，两边同色。
+    static var paneFill: Color {
+        if #available(iOS 27.1, *) { return Color(uiColor: .secondarySystemBackground) }
+        return .ddBackground
+    }
     let bridge: DouyinBridge
     let aweme: DYAweme
     let onClose: (() -> Void)?
@@ -6214,6 +6232,7 @@ struct DYCommentPanel: View {
     @State private var diggShown: [String: Int] = [:]
     @Environment(\.dyOpenSearch) private var openSearch
     @Environment(\.dyOpenCommentAuthor) private var openCommentAuthor
+    @Environment(\.dyTouchpadEngaged) private var touchpadEngaged
     @State private var listAtTop = true
     @State private var bottomSafeArea = DYDuoMetrics.windowBottomInset
     /// 评论区位置记忆：当前屏幕最上面那条一级评论（关掉再开时滚回这里）
@@ -6387,7 +6406,7 @@ struct DYCommentPanel: View {
         .accessibilityIdentifier("douyin.comments.panel")
         .padding(.trailing, fillsPane ? trailingInset : 0)
         .background {
-            if fillsPane { Color.ddBackground } else { GlassBackground() }
+            if fillsPane { Self.paneFill } else { GlassBackground() }
         }
         .modifier(DYRailReservedNudge(disabled: fillsPane))
         .onDisappear { saveCommentPosition() }
@@ -6397,7 +6416,7 @@ struct DYCommentPanel: View {
     private var classicBody: some View {
         panelContent
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(fillsPane ? Color(uiColor: .secondarySystemBackground) : .clear)
+            .background(fillsPane ? Self.paneFill : .clear)
             .clipped()
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("douyin.comments.panel")
@@ -6467,6 +6486,12 @@ struct DYCommentPanel: View {
                 .onChange(of: highlight) { _, h in
                     guard !showsCaption, let h else { return }
                     withAnimation(.snappy) { proxy.scrollTo(h, anchor: .center) }
+                }
+                // 竖屏半折叠点评论回复：键盘一弹，面板从下半屏整宽变成右侧窄栏，行高全变，
+                // 刚点的那条会被挤出视野。宽度变化时把回复对象重新带回中间（只改宽才触发，普通手机不受影响）
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in
+                    guard inputFocused, let id = replyTo?.id else { return }
+                    withAnimation(.snappy) { proxy.scrollTo(id, anchor: .center) }
                 }
             }
             .id(showsCaption)
@@ -6676,6 +6701,19 @@ struct DYCommentPanel: View {
         }
         .task { restoreDraft() }
         .onChange(of: draft) { _, text in DYCommentDraftStore.save(currentDraftKey, text: text) }
+        .onChange(of: inputFocused) { _, focused in
+            DYLiveModel.log("DDCMFOCUS focused=\(focused ? 1 : 0) reply=\(replyTo == nil ? 0 : 1) editing=\(DYKeyboardInputState.isEditingText() ? 1 : 0)")
+        }
+        // 半折叠：评论被触控板盖住（最小化）时交出焦点。否则用键盘自带收起键收掉后焦点状态还挂着，
+        // 下次叫回评论会自己弹键盘、直接进回复态
+        .onChange(of: touchpadEngaged) { _, engaged in
+            if engaged, inputFocused { inputFocused = false }
+        }
+        // 键盘真收起后输入框已不是第一响应者、FocusState 却没跟上：按真实状态对齐。
+        // 只认「已收起 + 不再是第一响应者」；willHide 只说明键盘要动，不代表输入结束，不能据此清焦点
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+            if inputFocused, !DYKeyboardInputState.isEditingText() { inputFocused = false }
+        }
         .onChange(of: replyTo?.id) { _, _ in switchDraftTarget() }
         // 选着要回复的人 / 输入框里有字：半折叠下半屏不切成触控板（DYTouchpad）
         .onChange(of: replyTo != nil, initial: true) { _, busy in DYTouchpadHold.shared.composing = busy }

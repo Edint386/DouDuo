@@ -60,6 +60,9 @@ struct DYCommentStage<Feed: View, Author: View>: View {
         let w = geo.size.width, h = geo.size.height
         // 只在竖屏半折叠（上视频下评论）且下半屏是评论时；书本式左右分、作者页、直播都不变
         let padLayout = layout.resident && layout.showsPane && !layout.sideBySide && !showsAuthorPane && !authorOpen
+        // 竖屏半折叠的完整状态：上下分 + 弹键盘后的「小电脑」左右分。键盘只是半折叠里的临时形态，
+        // 不能当成离开/重新进入半折叠——否则收键盘那一下会把评论区重置成触控板
+        let halfFold = padLayout || (layout.keyboardSplit && !showsAuthorPane && !authorOpen)
         // 刷到直播间（aweme == nil 且有 onLiveTap）：没有评论，直接是触控板，不能让下半屏黑着卡住
         let liveHere = aweme == nil && onLiveTap != nil
         let padActive = padLayout && ((padShown && aweme != nil) || liveHere)
@@ -67,8 +70,15 @@ struct DYCommentStage<Feed: View, Author: View>: View {
         return ZStack(alignment: .topLeading) {
             feed()
                 .environment(\.dyTouchpadEngaged, padActive)
+                // 分页器自己 ignoresSafeArea()，键盘把可布局区压矮后它照样伸到屏幕底（页高=滚动高度，翻页才对得齐），
+                // 视频却按整屏居中、下半截被键盘盖住。只传「键盘盖住多高」，每页内容压在键盘上方居中（只改参数不换结构）
+                .environment(\.dyPagerKeyboardOverlap, layout.keyboardSplit ? geo.safeAreaInsets.bottom : 0)
+                // 弹键盘只换宽不换页高：滚动位置原地不动，不会和过渡动画抢位置（上下抽动）
+                .environment(\.dyPagerHoldsPageHeight, layout.keyboardSplit)
                 .frame(width: layout.videoSize.width, height: layout.videoSize.height, alignment: .topLeading)
-                .environment(\.dyRestrictsPlaybackToPane, layout.showsPane && layout.sideBySide)
+                // 半折叠弹键盘不切这个开关：它一变，播放器的遮罩（DDOptionalMask）就换一种写法，
+                // 画面层整块拆掉重建，键盘一弹一收视频就闪一下。键盘分屏时视频照样被下面的 DDClipIf 裁在左栏里。
+                .environment(\.dyRestrictsPlaybackToPane, layout.showsPane && layout.sideBySide && !layout.keyboardSplit)
                 // 侧栏评论时视频区要裁边：播放器的黑边填充底会铺满整屏宽，盖住右侧评论栏
                 .modifier(DDClipIf(on: layout.showsPane && layout.sideBySide))
             if layout.showsPane {
@@ -77,19 +87,20 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                         author()
                             .padding(.trailing, layout.trailingInset)
                     } else if let cur = aweme {
-                        let closeComments: (() -> Void)? = showsCaption ? nil : (padLayout ? {
-                            // 半折叠关闭 ≠ 撤掉评论：最小化成触控板，视频按钮栏的评论键随时叫回来
+                        // 上下半折叠：关闭=最小化回触控板；书本式/常驻面板关闭入口为空，避免死操作；
+                        // 非半折叠的底部面板才允许真正关闭评论。
+                        let closeComments: (() -> Void)? = showsCaption || layout.resident ? (padLayout ? {
                             padTimer?.cancel()
                             withAnimation(.easeInOut(duration: 0.25)) { padShown = true }
-                        } : { showComments = false })
+                        } : nil) : { showComments = false }
                         DYCommentPanel(bridge: bridge, aweme: cur,
                                        onClose: closeComments,
                                        fillsPane: true,
                                        trailingInset: horizontalCommentStatus ? geo.safeAreaInsets.trailing : layout.trailingInset,
                                        horizontalStatus: horizontalCommentStatus)
                             .id(cur.id)
-                            // 半折叠上下分：顶部让给常驻的作者信息条（约 62pt）
-                            .padding(.top, padLayout && !liveHere && !showsCaption ? 62 : 0)
+                            // 面板被触控板盖住时让输入框交出焦点（见 DYCommentPanel），下次叫回评论不会自己弹键盘
+                            .environment(\.dyTouchpadEngaged, padActive)
                             .opacity(padActive ? 0 : 1)
                             .allowsHitTesting(!padActive)
                             .background(DYTouchSniffer { lastTouch = Date() })
@@ -101,13 +112,6 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                 .padding(.top, !DYDuoMetrics.isDuoHardware && layout.sideBySide ? DYDuoMetrics.windowSafeTop : 0)
                 .frame(width: layout.paneSize.width, height: layout.paneSize.height)
                 .clipped()
-                // 半折叠上下分：作者信息条常驻面板顶部（在触控板之上；直播间没有作品标题，不画）
-                .overlay(alignment: .top) {
-                    if padLayout, !liveHere, let cur = aweme, !showsCaption {
-                        DYHalfFoldInfoStrip(aweme: cur)
-                            .background(.ultraThinMaterial.opacity(0.92))
-                    }
-                }
                 // 触控板压在评论上面、倒影下面：桌面倒影照样投在黑底上（不重复挂第二层投光）
                 .overlay {
                     if padActive {
@@ -119,12 +123,36 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                         .transition(.opacity)
                     }
                 }
+                // 半折叠上下分：作者信息条放在触控区左下。必须排在触控板 overlay 之后：
+                // 触控板最底层是一整块 Color.black，信息条挂在它前面会被整个盖住。
+                // 直播间没有作品标题，不画。
+                .overlay(alignment: .bottomLeading) {
+                    if padActive, !liveHere, let cur = aweme, !showsCaption {
+                        DYHalfFoldInfoStrip(aweme: cur)
+                            .background(.ultraThinMaterial.opacity(0.92), in: .rect(cornerRadius: 14))
+                            .padding(.leading, 14)
+                            .padding(.bottom, 14)
+                    }
+                }
                 .animation(.easeInOut(duration: 0.35), value: padActive)
                 .overlay(alignment: .leading) {
                     if layout.sideBySide { Color(uiColor: .separator).frame(width: 0.5) }
                 }
                 .padding(.leading, layout.paneOrigin.x)
                 .padding(.top, layout.paneOrigin.y)
+            }
+            // 半折叠弹键盘：Duo 的键盘只画在折痕以下，系统报的键盘区从可布局区底边就开始了，
+            // 中间这条空带会露出底下的黑。垫一块和评论区同色的底（只在键盘区里，被键盘盖住的部分看不见），
+            // 看上去就是键盘铺满了下半屏。一弹键盘就整块铺上、不做动画：下半屏原本就是这个颜色的评论区，
+            // 键盘升起的这一下不会先闪黑
+            if layout.keyboardSplit {
+                DYCommentPanel.paneFill
+                    .frame(width: w + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing,
+                           height: geo.safeAreaInsets.bottom)
+                    .offset(x: -geo.safeAreaInsets.leading, y: h)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .transition(.identity)
             }
         }
         .frame(width: w, height: h, alignment: .topLeading)
@@ -147,15 +175,21 @@ struct DYCommentStage<Feed: View, Author: View>: View {
             onLayout(layout.resident, bookFold)
         }
         // 折成半折叠直接是触控板，点了才出评论；评论 4 秒没碰再回触控板。换视频不复位
-        .onChange(of: padLayout, initial: true) { _, on in
-            DYLiveModel.log("DDTOUCHPAD layout=\(on ? "半折叠上下分" : "其他")")
+        // 键盘弹出/收起只在 halfFold 内部切换（上下分 ↔ 小电脑），不复位触控板
+        .onChange(of: halfFold, initial: true) { _, on in
+            DYLiveModel.log("DDTOUCHPAD layout=\(on ? "半折叠" : "其他")")
             padTimer?.cancel()
             padShown = on
+        }
+        .onChange(of: layout.keyboardSplit) { _, split in
+            DYLiveModel.log("DDHALFKB split=\(split ? 1 : 0) geo=\(Int(w))x\(Int(h)) safeB=\(Int(geo.safeAreaInsets.bottom)) video=\(Int(layout.videoSize.width))x\(Int(layout.videoSize.height)) pane=\(Int(layout.paneSize.width))x\(Int(layout.paneSize.height))")
         }
         // 评论键在 feed 层：把「叫回评论」和当前状态共享出去（关闭按钮=最小化后的闭环）
         .onChange(of: padActive, initial: true) { _, active in
             DYHalfFoldPad.shared.engaged = active
             DYHalfFoldPad.shared.reopen = {
+                // 常驻面板不依赖 showComments，但三态闭环会读它；叫回时回填，避免第一次手动最小化落空
+                if !showComments { showComments = true }
                 withAnimation(.easeInOut(duration: 0.25)) { padShown = false }
                 lastTouch = Date()
                 armPad()
@@ -251,6 +285,11 @@ extension EnvironmentValues {
     @Entry var dyCommentsOpen = false
     /// 侧栏评论打开时限制画面和环境光的安全区扩展，保持播放器视图身份。
     @Entry var dyRestrictsPlaybackToPane = false
+    /// 竖屏半折叠弹键盘：键盘盖住分页器底部的高度（0 = 没盖）。分页器页高不变，只把每页内容收到键盘上方。
+    /// 参数切换，不换成另一种视图，避免重建播放器。
+    @Entry var dyPagerKeyboardOverlap: CGFloat = 0
+    /// 竖屏半折叠弹键盘：分页器页高沿用弹键盘前的值（滚动位置不用按新页高重排）。
+    @Entry var dyPagerHoldsPageHeight = false
 }
 
 /// 侧栏评论时把视频区裁到自己的框内（环境光底铺满整屏会盖住右侧评论栏，dd405e6 拿掉后评论纯黑）。
