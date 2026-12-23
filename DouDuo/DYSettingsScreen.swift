@@ -17,6 +17,7 @@ struct DYSettingsScreen: View {
     @AppStorage(DYConceptMetrics.capsuleLeftKey) private var capsuleLeft = false
     @AppStorage(DYCameraCutout.key) private var islandRing = true
     @AppStorage(DYDuoStatusPrefs.outerShowKey) private var outerStatusShown = false
+    @AppStorage(DYDuoStatusPrefs.barImmersiveHideKey) private var barImmersiveHide = false
     @AppStorage(DDFrameRateCap.key) private var cap60 = false
     @AppStorage(DYDuoStatusPrefs.alignOuterKey) private var alignOuter = false
     @AppStorage(DYDuoStatusPrefs.alignInnerKey) private var alignInner = true
@@ -74,7 +75,11 @@ struct DYSettingsScreen: View {
                         Toggle("胶囊靠左", isOn: $capsuleLeft).labelsHidden().tint(Color(uiColor: .systemGreen))
                             .accessibilityIdentifier("settings.capsuleLeft")
                     }
-                } header: { Text("界面") }
+                } header: { Text("界面") } footer: {
+                    if !DDChromeMode.isConceptRail(chromeMode) {
+                        Text("界面模式选「概念」或「TikTok 概念版」后，这里会出现胶囊大小、颜色和图标设置。")
+                    }
+                }
 
                 if DDChromeMode.isConceptRail(chromeMode) {
                     Section {
@@ -85,6 +90,7 @@ struct DYSettingsScreen: View {
                                     .accessibilityIdentifier("settings.conceptRailGlass")
                             }
                         }
+                        DYCapsuleSizeRow()
                         NavigationLink {
                             DYNavTintScreen()
                         } label: {
@@ -125,6 +131,12 @@ struct DYSettingsScreen: View {
                                      subtitle: outerStatusShown ? "合上用外屏时，播放中也一直显示" : "合上用外屏播放时藏起来，画面更干净") {
                             Toggle("外屏显示时间 / 电池", isOn: $outerStatusShown).labelsHidden().tint(Color(uiColor: .systemGreen))
                                 .accessibilityIdentifier("settings.duoOuterStatus")
+                        }
+                    } else {
+                        DDSettingRow(icon: "clock", tint: DDSettingTint.gray, title: "沉浸时隐藏时间 / 电池",
+                                     subtitle: barImmersiveHide ? "沉浸模式播放时藏起来，暂停后恢复" : "沉浸模式播放时照常显示") {
+                            Toggle("沉浸时隐藏时间 / 电池", isOn: $barImmersiveHide).labelsHidden().tint(Color(uiColor: .systemGreen))
+                                .accessibilityIdentifier("settings.barImmersiveHideStatus")
                         }
                     }
                 } header: { Text("进度与状态栏") }
@@ -514,5 +526,83 @@ private struct DYTwoFingerSettingRow: View {
             .labelsHidden()
             .accessibilityIdentifier("settings.twoFinger.\(dir)")
         }
+    }
+}
+
+/// 设置 → 胶囊大小：点一下关掉设置回到首页，屏幕中间出调节滑块，直接看首页上的真胶囊变大变小
+struct DYCapsuleSizeRow: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var size = DYCapsuleSize.shared
+
+    var body: some View {
+        Button {
+            dismiss()
+            // 等设置页收下去再出滑块
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { size.adjusting = true }
+            }
+        } label: {
+            DDSettingRow(icon: "plus.magnifyingglass", tint: DDSettingTint.gray, title: "胶囊大小",
+                         subtitle: size.user > 0 ? "已手动调整" : (DYDuoMetrics.isDuoHardware ? "自动：展开内屏时放大" : "自动")) {
+                Image(systemName: "chevron.forward").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("settings.capsuleSize")
+    }
+}
+
+/// 首页中间的胶囊大小滑块（挂在 App 根视图上，设置页关掉后浮在首页正中）
+struct DYCapsuleSizeAdjuster: ViewModifier {
+    @State private var size = DYCapsuleSize.shared
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if size.adjusting {
+                ZStack {
+                    // 点空白处也算完成
+                    Color.black.opacity(0.001).ignoresSafeArea()
+                        .onTapGesture { close() }
+                    panel
+                        .transition(.scale(scale: 0.9).combined(with: .opacity))
+                }
+            }
+        }
+    }
+
+    private var panel: some View {
+        VStack(spacing: 14) {
+            Text("胶囊大小").font(.headline).foregroundStyle(.white)
+            HStack(spacing: 12) {
+                Image(systemName: "capsule.portrait").font(.footnote).foregroundStyle(.white.opacity(0.7))
+                Slider(value: Binding(get: { size.value },
+                                      set: { size.user = ($0 * 20).rounded() / 20 }),
+                       in: DYCapsuleSize.range, step: 0.05)
+                    .tint(.white)
+                    .accessibilityIdentifier("capsuleSize.slider")
+                Image(systemName: "capsule.portrait").font(.title2).foregroundStyle(.white.opacity(0.7))
+            }
+            HStack(spacing: 12) {
+                Button("恢复自动") { withAnimation(.easeOut(duration: 0.2)) { size.user = 0 } }
+                    .buttonStyle(.bordered).tint(.white)
+                    .disabled(size.user == 0)
+                    .accessibilityIdentifier("capsuleSize.auto")
+                Button("完成") { close() }
+                    .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
+                    .accessibilityIdentifier("capsuleSize.done")
+            }
+            .font(.subheadline.weight(.semibold))
+        }
+        .padding(20)
+        .frame(maxWidth: 320)
+        .glassEffect(.regular.tint(Color.black.opacity(0.55)), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .environment(\.colorScheme, .dark)
+        .padding(.horizontal, 40)
+        .sensoryFeedback(.selection, trigger: size.value)
+    }
+
+    private func close() {
+        withAnimation(.easeOut(duration: 0.2)) { size.adjusting = false }
     }
 }

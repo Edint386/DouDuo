@@ -239,12 +239,6 @@ enum DYMedia {
         h["Referer"] = "https://live.douyin.com/"
         return h
     }
-    /// 直播 HLS：CDN 认 live.douyin.com 的 Referer，不带会 403（表现为一直转圈/黑屏）
-    static func liveAsset(_ url: URL) -> AVURLAsset {
-        var h = headers
-        h["Referer"] = "https://live.douyin.com/"
-        return AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": h])
-    }
 }
 
 extension PlayerPage {
@@ -570,6 +564,8 @@ struct PlayerPage: View {
     /// 首帧看门狗：接管起播后 800ms 没拿到像素帧（解码器解不动）→ 同一条换 VLC 软解，一条只降级一次
     @State private var ffWatch = DDFirstFrameWatch()
     @State private var ffFellBack = false
+    /// 画面卡住（只有声音）已经重建过一次
+    @State private var ffRebuilt = false
     /// 画面层报过 isReadyForDisplay（firstFrame 会被时间轴走动置真，不能拿来判「真出画」）
     @State private var layerReady = false
     /// 秒开期间：高清播放器（静音、几乎透明地叠在低清上面缓冲），就绪后淡入接管
@@ -628,11 +624,11 @@ struct PlayerPage: View {
         offlineContext?.onPositionUpdate?(seconds)
     }
 
-    private func restorePosition(_ seconds: Double, using player: AVPlayer) {
+    private func restorePosition(_ seconds: Double, using player: AVPlayer, exact: Bool = false) {
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
         guard offlineContext?.inLibrary == true else {
             // 重建接手（开关侧栏评论）要精确落点：默认容差会吸到前一个关键帧，关评论时往回跳好几秒
-            if handoffPosition != nil { player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) }
+            if exact || handoffPosition != nil { player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) }
             else { player.seek(to: time) }
             return
         }
@@ -1898,6 +1894,16 @@ struct PlayerPage: View {
                 let it = p.currentItem
                 DYLiveModel.log("DDFIRSTFRAME \(tag) ms=\(ms) fallback=vlc st=\(it?.status.rawValue ?? -1) tcs=\(p.timeControlStatus.rawValue) t=\(String(format: "%.2f", pos)) buf=\(String(format: "%.1f", DYPlaybackTelemetry.bufferedAhead(p)))s size=\(Int(it?.presentationSize.width ?? 0))x\(Int(it?.presentationSize.height ?? 0))")
                 startVLC(resumeAt: pos.isFinite && pos > 0.3 ? pos : 0)
+            },
+            unfreeze: { again, ms in
+                guard player === p, vlc == nil else { return }
+                let pos = p.currentTime().seconds
+                guard pos.isFinite else { return }
+                // 重建一条只做一次，避免重建后又判卡住来回拆
+                let willRebuild = again && !ffRebuilt
+                DYLiveModel.log("DDUNFREEZE \(tag) ms=\(ms) t=\(String(format: "%.2f", pos)) do=\(willRebuild ? "rebuild" : (again ? "none" : "seek"))")
+                if willRebuild { ffRebuilt = true; rebuild(exact: true) }
+                else if !again { seekTo(pos) }
             }))
     }
 
@@ -1983,7 +1989,8 @@ struct PlayerPage: View {
         return here
     }
 
-    private func rebuild() {
+    /// exact：精确落回原进度（默认容差会吸到前一个关键帧，画面卡住重建时会往回跳）
+    private func rebuild(exact: Bool = false) {
         cancelUpgrade()
         teardownPlayerOnly()
         seekInFlight = nil
@@ -2017,7 +2024,7 @@ struct PlayerPage: View {
         ffWatch.attach(item)
         let localResume = rebuildResumePosition
         if let localResume {
-            restorePosition(localResume, using: p)
+            restorePosition(localResume, using: p, exact: exact)
             DYStreamStore.shared.setPlayhead(id, localResume)
         }
         DYLiveModel.log("DDREBUILD \(id.suffix(6)) resume=\(localResume.map { String(format: "%.1f", $0) } ?? "nil") src=\(streamAsset != nil ? "stream" : (source == altURL ? "alt" : source.isFileURL ? "file" : "url"))")
@@ -2667,7 +2674,6 @@ struct PlayerPage: View {
     }
 }
 
-
 #if DEBUG
 enum DDLaunch { static let t0 = Date() }
 /// 调试：播放状态写进 Documents/ddlog.txt，真机上用 devicectl copy 拉回来看
@@ -2781,7 +2787,6 @@ final class PlayerUIView: UIView {
     }
 }
 
-
 extension AVPlayer {
     private static var softGen = 0
     /// 变速指令已发出、还没真正生效的那 35ms：避免定时拉回重复触发
@@ -2819,7 +2824,6 @@ extension AVPlayer {
 enum DYResumePolicy {
     static func shouldResumeAfterBackground(userPaused: Bool) -> Bool { !userPaused }
 }
-
 
 /// 诊断：长按加速/松手前后 1 秒的掉帧与播放器状态（DDBOOST）
 @MainActor enum DYBoostProbe {
@@ -2878,7 +2882,6 @@ enum DYResumePolicy {
         @objc func tick(_ l: CADisplayLink) { MainActor.assumeIsolated { DYBoostProbe.frame(l.timestamp) } }
     }
 }
-
 
 /// 播放进度（见 PlayerPage.clock）：只让读它的小视图跟着刷新
 @MainActor final class DDPlaybackClock: ObservableObject {

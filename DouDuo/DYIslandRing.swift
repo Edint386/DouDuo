@@ -10,6 +10,8 @@ enum DYDuoStatusPrefs {
     /// 概念模式右缘胶囊对齐系统时间 / 电池那一列：外屏、内屏各一个开关
     static let alignOuterKey = "douyin_duo_align_outer_v1"
     static let alignInnerKey = "douyin_duo_align_inner_v1"
+    /// 直板机：沉浸模式播放时藏时间 / 电池（默认关，Duo 不用这个开关）
+    static let barImmersiveHideKey = "douyin_bar_immersive_hide_status_v1"
     static var outerShow: Bool { UserDefaults.standard.object(forKey: outerShowKey) as? Bool ?? false }
 }
 
@@ -47,6 +49,10 @@ enum DYCameraCutout {
               shape.responds(to: NSSelectorFromString("rect")),
               let rect = (shape.value(forKey: "rect") as? NSValue)?.cgRectValue else { return nil }
         guard rect.minY > 4, rect.width > rect.height * 2, rect.height > 20, rect.height < 50 else { return nil }
+        // 药丸只有一百多 pt 宽、居中；系统若把整条状态栏当排除区报回来（又宽又贴满屏宽），
+        // 画出去就是一个横跨整屏的空胶囊圈，宁可不画
+        let portrait = screen.fixedCoordinateSpace.bounds
+        guard rect.width < 220, abs(rect.midX - portrait.midX) < 24 else { return nil }
         return window.convert(rect, from: screen.fixedCoordinateSpace)
     }
 }

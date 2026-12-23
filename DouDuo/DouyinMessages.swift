@@ -214,7 +214,6 @@ final class DYMessageCache: ObservableObject {
     @Published private(set) var hasSession = false
     var accountScope: String { scope }
     private var refreshing = Set<String>()
-    private var friendsRefreshing = Set<String>()
     private var lastSavedData: Data?
     /// 缓存落盘：JSON 编码 + 原子写全部放并发队列，主线程不再被几百 KB 的编码/写盘卡住。
     /// 同一时刻只跑一次，期间新的 save() 只更新「待写快照」，结束时写最新那份。
@@ -655,7 +654,6 @@ enum DYMsgRoute: Hashable {
         case .stranger: "陌生人消息"
         }
     }
-    var isNotice: Bool { self != .stranger }
 
     /// 退出分类要标已读的服务端分组号
     var readGroups: [Int] {
@@ -723,7 +721,13 @@ struct DYMessagesScreen: View {
     var startsOnMine = false
     /// 概念简洁：右下角换成首页那根导航胶囊（推荐 / 直播 / 信息 / 我的 / 更多），参数 = 当前是否在「我的」、切信息/我的
     var conceptNav: ((Bool, Int, @escaping (Bool) -> Void) -> AnyView)? = nil
-    @State private var showingMine = false
+    /// 用户在页内切过就以它为准；没切过时按 startsOnMine 决定。不用 onAppear 再改：
+    /// 有的系统版本上那一下没生效，点「我的」进来停在了信息页
+    @State private var mineChoice: Bool?
+    private var showingMine: Bool {
+        get { mineChoice ?? (startsOnMine && mineContent != nil) }
+        nonmutating set { mineChoice = newValue }
+    }
     /// 「我的」第一次切过去后就常驻（隐藏而不销毁），之后信息 ⇄ 我的来回切不再重建、不重拉资料和作品
     @State private var mineMounted = false
     let onWeb: (URL) -> Void
@@ -827,7 +831,6 @@ struct DYMessagesScreen: View {
             GeometryReader { safeGeometry in
                 messageContent
                     .onChange(of: safeGeometry.safeAreaInsets.top, initial: true) { _, value in messageTopInset = value }
-                    .onAppear { if startsOnMine, mineContent != nil { showingMine = true } }
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("douyin.messages.root")
                     .modifier(DYSystemTabBar(hidden: !sidebarVisible && navigation.hasDetail && !keepsSharedChatDock,
@@ -985,6 +988,7 @@ struct DYMessagesScreen: View {
                     Task { try? await Task.sleep(for: .milliseconds(600)); await nativeChat.refreshLatest() }
                 }
             }
+            composer.detachedSend = Self.detachedChatSend
             composer.onImageSent = { [weak nativeChat] in
                 guard DYNativeChat.enabled, let nativeChat else { return }
                 nativeChat.bumpPolling()
@@ -1612,13 +1616,6 @@ struct DYMessagesScreen: View {
         let panel = cache.strangerUnread ?? strangerConversations.reduce(0) { $0 + (Int($1.badge) ?? 0) }
         return panel + unfollowedConversations.reduce(0) { $0 + (Int($1.badge) ?? ($1.badge.isEmpty ? 0 : 1)) }
     }
-    private var strangerSummary: String {
-        if let first = unfollowedConversations.first ?? cache.strangerRows.first {
-            return first.preview.isEmpty ? first.name : "\(first.name)：\(first.preview)"
-        }
-        guard let box = strangerConversations.first else { return "非好友发来的私信" }
-        return box.preview.isEmpty ? "非好友发来的私信" : box.preview
-    }
     private var friendConversations: [DYConversationRow] { conversations.filter { !$0.stranger && !cache.isUnfollowed($0) && cache.hiddenConversations[$0.id] == nil } }
     private var unfollowedConversations: [DYConversationRow] { conversations.filter { cache.isUnfollowed($0) } }
     private var strangerConversations: [DYConversationRow] { conversations.filter(\.stranger) }
@@ -1886,7 +1883,7 @@ struct DYMessagesScreen: View {
         navigation.openChat(row.id, from: nil)
         composerAttachFailed = nil
         composer.setAccountScope(cache.accountScope)
-        composer.attachNative(id: row.id)
+        if !row.stranger { composer.attachNative(id: row.id) }
         composerAttach = Task { await attachComposer(row) }
         await nativeChat.open(row.id)
         markChatRead(row.id, fallbackLast: row.lastMessageID)
@@ -1915,6 +1912,31 @@ struct DYMessagesScreen: View {
         }
         guard let web = chatModel.web else { return }
         Task { await DYChatOpener.reportRead(rowID, web: web) }
+    }
+
+    /// 主私信网页一直没连上：另开一张后台私信网页代发（同续火花），网页还活着时回查送达再拆
+    private static func detachedChatSend(_ convID: String, _ text: String) async -> DYChatSendOutcome {
+        let c = try? await DYNativeIM.shared.conversation(convID)
+        var recent: [DYIMMessage] = []
+        if let c { recent = (try? await DYNativeIM.shared.recentMessages(c, limit: 30)) ?? [] }
+        let baseline = DYIMMessageBaseline(serverIDs: Set(recent.map(\.serverID)),
+                                           clientIDs: Set(recent.map(\.clientID).filter { !$0.isEmpty }))
+        let since = UInt64(Date().timeIntervalSince1970 * 1000)
+        var state: DYIMDelivery = .missing
+        let (outcome, _) = await DYChatWebSender.send(text, conversationID: convID) {
+            if let c {
+                state = await DYNativeIM.shared.deliveryState(c, clientID: "", text: text, since: since,
+                                                              baseline: baseline, attempts: 12)
+            } else {
+                try? await Task.sleep(for: .seconds(4))
+            }
+            return state == .delivered
+        }
+        switch outcome {
+        case .notSent: return .failed
+        case .submitted: return state == .delivered || c == nil ? .sent : .unconfirmed
+        case .unconfirmed: return state == .delivered ? .sent : .unconfirmed
+        }
     }
 
     /// 后台把私信网页切到这条会话并接上原生输入框；页面没准备好就重载一次私信页再试
@@ -2542,18 +2564,6 @@ struct DYMessagesScreen: View {
             .frame(minWidth: 44, minHeight: 44)
             .disabled(openingChat != nil)
             .accessibilityIdentifier("douyin.messages.back")
-    }
-
-    /// 右侧竖栏里的四个分类：互动 / 粉丝 / 系统 / 陌生人，竖着排，带未读角标
-    private var categoryRail: some View {
-        VStack(spacing: 6) {
-            railCategory(.interactive, icon: "heart.fill",
-                         badge: (counts[DYNoticeGroup.comment.rawValue] ?? 0) + (counts[DYNoticeGroup.digg.rawValue] ?? 0))
-            railCategory(.fans, icon: "person.fill", badge: counts[DYNoticeGroup.fans.rawValue] ?? 0)
-            railCategory(.system, icon: "bell.fill", badge: counts[DYNoticeGroup.system.rawValue] ?? 0)
-            railCategory(.stranger, icon: "person.crop.circle.badge.questionmark", badge: strangerBadge)
-        }
-        .padding(.vertical, 4)
     }
 
     private func railCategory(_ route: DYMsgRoute, icon: String, badge: Int) -> some View {
@@ -3308,7 +3318,6 @@ struct DYNoticeListScreen: View {
 
 // MARK: - 公共部件
 
-
 // MARK: - 打开会话（root 与陌生人二级页共用）
 
 /// 私信走网页：普通会话在主列表（onMouseDown 选中）；陌生人先点「陌生人消息」聚合项（React onClick）
@@ -4051,7 +4060,9 @@ struct DYForwardScreen: View {
             let g = geo.frame(in: .global)
             let a = anchor.offsetBy(dx: -g.minX, dy: -g.minY)
             let tail = DYConceptMetrics.bubbleTail
-            let width = min(440, max(260, a.minX - 6))
+            // 分享键在左半屏（胶囊靠左）：对话框长在它右边，尖角朝左
+            let onLeft = a.midX < geo.size.width / 2
+            let width = min(440, max(260, (onLeft ? geo.size.width - a.maxX : a.minX) - 6))
             let h = bubbleHeight
             // 整个对话框按 0.9 显示（排版照原尺寸，以尖角为中心等比缩，里面的网页朋友行也跟着缩，点按坐标不乱）
             let k = DYConceptMetrics.forwardBubbleScale
@@ -4086,17 +4097,17 @@ struct DYForwardScreen: View {
                                      contactOverride: webPicker ? pickerRow(avatar: 60) : nil,
                                      bare: true)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.trailing, tail)
+                    .padding(onLeft ? .leading : .trailing, tail)
                     .frame(width: width)
                     .background {
                         GeometryReader { p in Color.clear.preference(key: DYForwardBubbleHeightKey.self, value: p.size.height) }
                     }
                     .glassEffect(.regular.tint(Color.black.opacity(0.6)),
-                                 in: DYSpeechBubble(radius: 26, tail: tail, tailBottom: tailBottom))
+                                 in: DYSpeechBubble(radius: 26, tail: tail, tailBottom: tailBottom, tailOnLeading: onLeft))
                     // 弹出：从分享键那里过冲回弹；收回：快速缩回分享键
-                    .scaleEffect((bubbleShown ? 1 : 0.1) * k, anchor: UnitPoint(x: 1, y: h > 0 ? min(1, max(0, 1 - tailBottom / h)) : 1))
+                    .scaleEffect((bubbleShown ? 1 : 0.1) * k, anchor: UnitPoint(x: onLeft ? 0 : 1, y: h > 0 ? min(1, max(0, 1 - tailBottom / h)) : 1))
                     .opacity(bubbleShown ? 1 : 0)
-                    .position(x: a.minX - 4 - width / 2, y: bottom - h / 2)
+                    .position(x: onLeft ? a.maxX + 4 + width / 2 : a.minX - 4 - width / 2, y: bottom - h / 2)
                     .accessibilityIdentifier("douyin.forward.bubble")
             }
             .onPreferenceChange(DYForwardBubbleHeightKey.self) { bubbleHeight = $0 }
@@ -5755,7 +5766,6 @@ struct DYForwardMenu: View {
     }
 }
 
-
 /// 诊断：从首页点「消息」到信息页出现在屏幕上用了多久（DDMSGOPEN tap→appear）
 @MainActor enum DYMessageOpenProbe {
     private static var tapAt: CFTimeInterval = 0
@@ -5771,7 +5781,6 @@ struct DYForwardMenu: View {
     }
 }
 
-
 /// 常驻聊天网页里的视频、语音：离开会话或关掉信息页时一律停掉（网页自己放的视频不归原生播放器管）。
 @MainActor enum DYChatMedia {
     static let pauseJS = "document.querySelectorAll('video,audio').forEach(m=>{try{m.pause()}catch(e){}});true"
@@ -5783,7 +5792,6 @@ struct DYForwardMenu: View {
     }
 }
 
-
 /// 当前窗口是否处于分屏（窗口比整块屏幕窄）。只用来决定信息/我的页侧栏放哪边。
 enum DYWindowSplit {
     @MainActor static var isSplit: Bool {
@@ -5793,7 +5801,6 @@ enum DYWindowSplit {
         return window.bounds.width < scene.screen.bounds.width - 1
     }
 }
-
 
 /// 分享「更多」里的搜索框：UIKit UITextField，出现后主动 becomeFirstResponder（弹键盘），点它也一定能编辑。
 /// 每一步都记日志（DDFWDSEARCH），万一还不出键盘能看出卡在哪。
@@ -5890,5 +5897,4 @@ private struct DYHorizontalBarOnly<Content: View>: View {
         if edge == nil { content() }
     }
 }
-
 

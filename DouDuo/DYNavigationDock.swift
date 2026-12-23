@@ -144,6 +144,10 @@ final class DYPlaybackVisibility {
 final class DYImmersiveState {
     static let shared = DYImmersiveState()
     var on = false
+    /// 点进去的视频（作者主页、搜索、分享）自己的沉浸开关
+    var listOn = false
+    /// 开着的点进去的播放页（后开的在后面）：双指手势只归最上面那层，首页不跟着响应
+    var listPages: [UUID] = []
 }
 
 struct DYImmersiveExitButton: View {
@@ -313,7 +317,6 @@ struct DYNativeVideoActions: View {
     let onToggleClean: () -> Void
     var onBack: (() -> Void)? = nil
     var backIdentifier = "douyin.list.back"
-    var inlineTopInset: CGFloat? = nil
     @State private var anchorFrame: CGRect = .zero
     @State private var windowHeight: CGFloat = 0
 
@@ -324,10 +327,6 @@ struct DYNativeVideoActions: View {
     private var standaloneBottomClearance: CGFloat {
         guard onBack != nil, !anchorFrame.isEmpty else { return 0 }
         return min(60, max(0, availableBelowControls - railHeight - 70))
-    }
-    private var showsInlineCleanControl: Bool {
-        onBack == nil && verticalEdge == nil
-            && (!DYDuoMetrics.isDuoHardware || (stacksLandscapeComments && !hingeClosed))
     }
     private var slotHeight: CGFloat {
         let minimum = railHeight + standaloneBottomClearance

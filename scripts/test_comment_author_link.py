@@ -52,6 +52,12 @@ check("展开回复命中右扩 120pt 且负 padding 抵消布局",
       ".padding(.trailing, 120)" in rb and ".padding(.trailing, -120)" in rb and ".contentShape(Rectangle())" in rb)
 check("展开回复没有改成整行宽（避免误触下一条头像）",
       "maxWidth: .infinity" not in rb)
+# 列表播放器（我的作品、作者作品、搜索、历史、消息里打开的视频）也要接上，否则点头像没反应
+ext = (root / "DouDuo" / "DouyinExtras.swift").read_text(encoding="utf-8")
+lp = re.search(r"struct DYListPlayer: View \{.*?\n\}\n", ext, re.S)
+lp = lp.group(0) if lp else ""
+check("列表播放器注入了评论作者回调", ".environment(\\.dyOpenCommentAuthor" in lp)
+check("列表播放器先收评论再开主页", "showComments = false" in lp and "openAuthor(a)" in lp)
 
 if failures:
     print(f"{len(failures)} 项检查失败")

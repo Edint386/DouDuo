@@ -24,7 +24,6 @@ extension DYDanmaku {
     }
 }
 
-
 struct DYUser: Decodable, Equatable {
     let name: String
     let avatar: String?
@@ -311,9 +310,6 @@ extension DouyinBridge {
         }
     }
 
-
-
-
     func fetchReplies(_ id: String, commentID: String, cursor: Int) async throws -> (items: [DYComment], cursor: Int, hasMore: Bool) {
         if DYNative.enabled, let p = await DYNative.replies(id, commentID: commentID, cursor: cursor) { return p }
         if DYNative.nativeOnly { throw DYError.bad("原生接口失败：回复") }
@@ -585,12 +581,6 @@ extension DouyinBridge {
         return r.danmakuID ?? UUID().uuidString
     }
 
-    func deleteDanmaku(_ id: String) async -> Bool {
-        guard let d = try? await call(Self.danmakuDeleteJS, args: ["did": id], attempts: 1),
-              let r = try? JSONDecoder().decode(DYPublishResp.self, from: d) else { return false }
-        return r.status == 200 && (r.code ?? 0) == 0
-    }
-
     private static let cmap = #"""
     const cmapImg = o => { const u = o && o.url_list && o.url_list[0]; return u ? { u, w: o.width || 0, h: o.height || 0 } : null; };
     const cmapImages = c => (c.image_list || []).map(x => {
@@ -791,13 +781,6 @@ extension DouyinBridge {
       avatar: first(u.avatar_thumb) || first(u.avatar_168x168) || first(u.avatar_300x300),
       secUid: u.sec_uid || ''
     }));
-    return JSON.stringify({ status: r.s, items: arr, cursor: String(d.cursor || 0), hasMore: !!d.has_more });
-    """#
-
-    static let followingJS = #"""
-    const r = await req('GET', '/aweme/v1/web/user/following/list/?' + q({ sec_user_id: sec, count: '30', cursor: cursor, offset: cursor, source_type: '1' }));
-    const d = parse(r.t) || {};
-    const arr = (d.followings || []).filter(u => u).map(u => ({ name: u.nickname || '', avatar: first(u.avatar_thumb) || first(u.avatar_medium), secUid: u.sec_uid || '' }));
     return JSON.stringify({ status: r.s, items: arr, cursor: String(d.cursor || 0), hasMore: !!d.has_more });
     """#
 
@@ -1120,7 +1103,6 @@ struct DYDanmakuLayer: View {
         .allowsHitTesting(false)
     }
 }
-
 
 // MARK: - 保存到相册
 
@@ -1470,6 +1452,9 @@ struct DYListPlayer: View {
     @State private var failedOfflineVideos: Set<String> = []
     @State private var userScrolling = false
     @State private var scrollEndTask: Task<Void, Never>?
+    /// 自己在 DYImmersiveState.listPages 里的登记号
+    @State private var pageID = UUID()
+    @AppStorage(DYDuoStatusPrefs.barImmersiveHideKey) private var barImmersiveHide = false
 
     init(bridge: DouyinBridge, title: String, items: [DYAweme], start: Int,
          loadMore: (() async -> [DYAweme])? = nil, onAuthor: @escaping (DYAweme) -> Void,
@@ -1500,6 +1485,34 @@ struct DYListPlayer: View {
     private var current: DYAweme? { playback.items.first { $0.id == playback.currentID } }
     private var allowsOnlineActions: Bool { !offlineLibrary || !networkIsOffline }
 
+    private var twoFingerEnabled: Bool {
+        DYImmersiveState.shared.listPages.last == pageID
+            && searchSession == nil && !showSettings && web == nil && authorSheet == nil
+    }
+
+    /// 双指滑动：上开作者主页，下进出沉浸；这里没有分类，左右不响应
+    private func handleTwoFinger(_ dir: DYTwoFingerSwipe.Direction) {
+        let act = DYTwoFingerSwipe.action(dir, authorOpen: false, current: DYTab.recommend, order: [.recommend],
+                                          choice: DYTwoFingerSwipe.choice(for: dir))
+        DYLiveModel.log("DDTWO dir=\(dir) act=\(act) screen=list")
+        switch act {
+        case .openAuthor:
+            guard let item = current, requireConnection() else { return }
+            showComments = false
+            if presentsAuthor { openAuthor(item.author) } else { onAuthor(item) }
+        case .toggleImmersive:
+            withAnimation(.easeOut(duration: 0.2)) { DYImmersiveState.shared.listOn.toggle() }
+        case .toggleComments:
+            if requireConnection() { showComments.toggle() }
+        case .closeAuthor, .switchTab, .none: break
+        }
+    }
+
+    /// 直板机：设置里打开「沉浸时隐藏时间 / 电池」才藏
+    private var hidesStatusBar: Bool {
+        !DYDuoMetrics.isDuoHardware && barImmersiveHide && DYImmersiveState.shared.listOn && !DYPlaybackVisibility.shared.paused
+    }
+
     var body: some View {
         DYCommentPlayerLayout(bridge: bridge, aweme: current, showComments: $showComments, focus: commentFocus,
                               onBack: { dismiss() }, backIdentifier: offlineLibrary ? "offline.library.close" : "douyin.list.back",
@@ -1518,6 +1531,17 @@ struct DYListPlayer: View {
         }
         // 左缘右滑返回上一层（博主主页 / 我的 / 搜索结果 / 消息里点开的视频）
         .dyEdgeBack(enabled: searchSession == nil) { dismiss() }
+        .dyTwoFingerSwipe(enabled: twoFingerEnabled) { handleTwoFinger($0) }
+        .statusBarHidden(hidesStatusBar)
+        .onAppear {
+            DYImmersiveState.shared.listOn = false
+            DYImmersiveState.shared.listPages.removeAll { $0 == pageID }
+            DYImmersiveState.shared.listPages.append(pageID)
+        }
+        .onDisappear {
+            DYImmersiveState.shared.listOn = false
+            DYImmersiveState.shared.listPages.removeAll { $0 == pageID }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(offlineLibrary ? "offline.library.content" : "douyin.list.player")
         .accessibilityValue(playback.currentID ?? "")
@@ -1591,6 +1615,13 @@ struct DYListPlayer: View {
             }
         }
         .environment(\.dyOpenSettings, { if !offlineLibrary { showSettings = true } })
+        // 评论区点头像 / 昵称：先收评论（底部弹层是全屏覆盖），等它退场再开作者主页，否则主页弹不出来
+        .environment(\.dyOpenCommentAuthor, { a in
+            guard requireConnection() else { return }
+            let wasShowing = showComments
+            showComments = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + (wasShowing ? 0.35 : 0)) { openAuthor(a) }
+        })
         .sheet(isPresented: $showSettings, onDismiss: { DDPlayback.shared.releaseCover() }) {
             DYSettingsScreen()
                 .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }   // 设置页也停掉视频
@@ -2105,7 +2136,6 @@ struct DYListTarget: Identifiable {
 }
 
 // MARK: - 搜索
-
 
 struct DYSearchScreen: View {
     let bridge: DouyinBridge
@@ -2631,7 +2661,8 @@ struct DYMineScreen: View {
         // 同一账号再进来：列表沿用缓存（不清空、不重拉），只有换了账号才重建
         if let u = user, previous?.secUid != u.secUid {
             cancelLikeResync()
-            DYLikeSyncCenter.shared.reset(reason: "secUidChanged")
+            // 首次读到资料（previous 为空）不算换号：此前在推荐流点的赞还等着同步，不能清
+            if previous != nil { DYLikeSyncCenter.shared.reset(reason: "secUidChanged") }
             models = [:]; Self.cachedModels = [:]; ensure(kind)
         } else if user != nil, models.isEmpty {
             models = [:]; Self.cachedModels = [:]; ensure(kind)
@@ -3818,49 +3849,12 @@ final class DYPagedModelHolder: ObservableObject {
     }
 }
 
-
-#if DEBUG
-/// 真机自检：用 App 里真实的接口函数逐个跑一遍（登录态），结果写 ddlog，不用点界面
-@MainActor enum DDSelfTest {
-    static func run(_ b: DouyinBridge) async {
-        try? await Task.sleep(nanoseconds: 5_000_000_000)
-        func log(_ s: String) { DYLiveModel.log("DDSELF " + s) }
-        await b.debugExportCookies()
-        do { let u = try await b.selfProfile(); log("self ok name=\(u.name) likes=\(u.likes) works=\(u.works) sec=\(u.secUid.prefix(10))") }
-        catch { log("self FAIL \(error.localizedDescription)") }
-        for k in DYListKind.allCases {
-            do {
-                let r = try await b.myList(k, cursor: "0")
-                let playable = r.items.filter { $0.play != nil || !$0.images.isEmpty }.count
-                log("\(k.title) ok n=\(r.items.count) playable=\(playable) more=\(r.hasMore) cur=\(r.cursor) first=\(r.items.first?.desc.prefix(16) ?? "-")")
-                if r.hasMore {
-                    let r2 = try await b.myList(k, cursor: r.cursor)
-                    log("\(k.title) page2 n=\(r2.items.count) dup=\(Set(r.items.map(\.id)).intersection(r2.items.map(\.id)).count)")
-                }
-            } catch { log("\(k.title) FAIL \(error.localizedDescription)") }
-        }
-        do { let r = try await b.followFeed(cursor: "0"); log("关注 ok n=\(r.items.count) more=\(r.hasMore) first=\(r.items.first?.author.name ?? "-")") }
-        catch { log("关注 FAIL \(error.localizedDescription)") }
-        do {
-            let r = try await b.search("猫", offset: "0")
-            log("搜索 ok n=\(r.items.count) more=\(r.hasMore) cur=\(r.cursor) first=\(r.items.first?.desc.prefix(16) ?? "-")")
-            if r.hasMore { let r2 = try await b.search("猫", offset: r.cursor); log("搜索 page2 n=\(r2.items.count)") }
-        } catch { log("搜索 FAIL \(error.localizedDescription)") }
-        let sug = await b.suggest("猫"); log("联想 n=\(sug.count) first=\(sug.first?.word ?? "-")")
-        log("done")
-    }
-}
-#endif
-
-
 extension ToolbarContent {
     @ToolbarContentBuilder func dyVerticalPreferred() -> some ToolbarContent {
         if #available(iOS 27.1, *) { self.axisBehavior(.verticalPreferred) }
         else { self }
     }
 }
-
-
 
 #if DEBUG
 private struct DYSelfProfileBackdropPreview: View {
