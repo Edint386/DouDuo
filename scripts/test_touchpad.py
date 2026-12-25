@@ -15,17 +15,17 @@ def check(ok, msg):
 check("static var padDelay: Double { 4 }" in stage, "4 秒")
 check("let padLayout = layout.resident && layout.showsPane && !layout.sideBySide && !showsAuthorPane && !authorOpen" in stage,
       "只在竖屏半折叠上视频下评论时（书本式 / 作者页不变）")
-i = stage.index(".onChange(of: padLayout, initial: true)")
+i = stage.index(".onChange(of: halfFold, initial: true)")
 check("padShown = on" in stage[i:i+260] and ".onChange(of: aweme" not in stage and ".onChange(of: aweme?.id" not in stage,
-      "换视频不闪回评论，只有进出半折叠才复位")
+      "换视频不闪回评论，只有进出半折叠才复位（键盘收放不算，见 halfFold）")
 check('keyboardUp ? "键盘弹着" : DYTouchpadHold.shared.composing ? "正在回复" : idle < Self.padDelay ? "" : "ok"' in stage,
       "打字 / 写回复 / 4 秒内碰过评论时不切")
 check("touching" not in stage and "lastTouch = Date()" in stage and "func touchesMoved" in pad, "按最后一次碰的时刻计时，不存按着状态")
 check("DYTouchpadHold.shared.composing = busy" in feed and "replyTo != nil || !draft.isEmpty" not in feed, "存着的草稿不挡触控板，只有选了回复对象才挡")
 check(".background(DYTouchSniffer" in stage and "cancelsTouchesInView = false" in pad and "shouldRecognizeSimultaneouslyWith" in pad,
       "碰评论区重新计时且不拦截评论区手势")
-check("DYTouchpadPane(onTap: {" in stage and "padShown = false" in stage[stage.index("DYTouchpadPane(onTap: {"):stage.index("DYTouchpadPane(onTap: {")+320],
-      "单击触控板回评论")
+check("DYTouchpadPane(onTap: {" in stage and "DYTouchpadLink.shared.player?.togglePlay()" in stage[stage.index("DYTouchpadPane(onTap: {"):stage.index("DYTouchpadPane(onTap: {")+420],
+      "单击触控板暂停/播放（回评论走 rail 评论键）")
 check(".dyDeskLight" not in stage, "桌面投光随环境光一起去掉（逐帧取图太耗电）")
 check("Color.black" in pad and "DYCornerBrackets()" in pad, "黑底 + 四角取景框")
 # 1B 手势
