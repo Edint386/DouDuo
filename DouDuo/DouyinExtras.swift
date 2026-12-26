@@ -1517,7 +1517,9 @@ struct DYListPlayer: View {
     var body: some View {
         DYCommentPlayerLayout(bridge: bridge, aweme: current, showComments: $showComments, focus: commentFocus,
                               onBack: { dismiss() }, backIdentifier: offlineLibrary ? "offline.library.close" : "douyin.list.back",
-                              allowsComments: allowsOnlineActions, allowsResidentComments: !offlineLibrary) { insets in
+                              // 离线库也走折痕布局（用户实测：半折叠/书本式下视频横跨折痕被切两半）。
+                              // 离线没网时面板区是黑的（commentItem 为 nil 不渲染面板），视频几何正确优先。
+                              allowsComments: allowsOnlineActions, allowsResidentComments: true) { insets in
             ZStack(alignment: .topLeading) {
                 Color.ddBackground.ignoresSafeArea()
                 pager(insets)
