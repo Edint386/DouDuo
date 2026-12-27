@@ -1007,6 +1007,14 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         return s.contains("sessionid") || s == "1"
     }
 
+    /// 登录态指纹：sessionid + uid 相关 cookie 的拼串。用来判断「打开网页期间登录态有没有变」——
+    /// 没变就不重置推荐流（以前关网页一律 reloadAfterLogin，只是逛了一圈主页也把看到一半的视频刷没了）。
+    static func loginFingerprint() async -> String {
+        let cs = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        return cs.filter { $0.domain.contains("douyin") && ($0.name == "sessionid" || $0.name.hasPrefix("uid") || $0.name == "sid_tt" || $0.name == "sessionid_ss") }
+            .map { "\($0.name)=\($0.value)" }.sorted().joined(separator: "|")
+    }
+
     /// insert：要「插到最前」的评论 cid（逗号分隔，一级评论在前、楼中楼在后）。网页从消息点评论跳视频就是这么定位的，
     /// 实测传楼中楼 cid 时会把它的一级评论顶到第一条，并把那条回复放进 reply_comment。
     func fetchComments(_ id: String, cursor: Int, insert: String? = nil) async throws -> (items: [DYComment], cursor: Int, hasMore: Bool, total: Int) {
@@ -2169,6 +2177,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     @State private var commentRailSettle = false
     @State private var commentRailSettleToken = UUID()
     @State private var web: DYWebTarget?
+    /// 打开网页那一刻的登录态指纹；关闭时对比，没变就不刷推荐
+    @State private var webLoginSnapshot: String?
     /// App 内登录页（关注页「登录」等入口）
     @State private var showAppLogin = false
     @State private var showSettings = false
@@ -2426,10 +2436,25 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         .fullScreenCover(item: $web, onDismiss: {
             // 人还在直播间里（点礼物去官网）时只关网页：重置直播会把人甩出直播间
             if tab == .live, live.entered { return }
-            // 网页里可能登录 / 过了验证：重开签名页，先重新读登录态，再刷推荐
-            reloadAfterLogin()
+            // 只是逛了一圈（比如看作者主页网页版）、登录态没变：保持原推荐，别把人看到一半的视频刷掉。
+            // 登录 / 过验证 / 换账号（指纹变了）才重开签名页刷推荐。
+            Task { @MainActor in
+                let unchanged = await DouyinBridge.loginFingerprint() == webLoginSnapshot
+                // 指纹没变但推荐本来就是空的/坏的（被验证墙挡住才去开的网页）：照样重刷救人
+                let brokenFeed = !feed.offlinePlayback && feed.items.isEmpty
+                if unchanged && !brokenFeed {
+                    DYLiveModel.log("DDWEBDISMISS login 没变，推荐不刷")
+                } else {
+                    DYLiveModel.log("DDWEBDISMISS login\(unchanged ? "没变但推荐为空" : "变了")，重读登录态刷推荐")
+                    reloadAfterLogin()
+                }
+                webLoginSnapshot = nil
+            }
         }) { t in
             DouyinWebScreen(start: t.url)
+        }
+        .onChange(of: web != nil) { _, open in
+            if open { Task { @MainActor in webLoginSnapshot = await DouyinBridge.loginFingerprint() } }
         }
         .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
         .modifier(DYSessionLostAlert { showAppLogin = true })
@@ -3765,6 +3790,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     @State var showComments = false
     @State private var captionItem: DYAweme?
     @State private var web: DYWebTarget?
+    /// 打开网页那一刻的登录态指纹；关闭时对比，没变就不刷推荐
+    @State private var webLoginSnapshot: String?
     /// App 内登录页（关注页「登录」等入口）
     @State private var showAppLogin = false
     @State private var showSettings = false
@@ -3933,10 +3960,25 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .fullScreenCover(item: $web, onDismiss: {
             // 人还在直播间里（点礼物去官网）时只关网页：重置直播会把人甩出直播间
             if tab == .live, live.entered { return }
-            // 网页里可能登录 / 过了验证：重开签名页，先重新读登录态，再刷推荐
-            reloadAfterLogin()
+            // 只是逛了一圈（比如看作者主页网页版）、登录态没变：保持原推荐，别把人看到一半的视频刷掉。
+            // 登录 / 过验证 / 换账号（指纹变了）才重开签名页刷推荐。
+            Task { @MainActor in
+                let unchanged = await DouyinBridge.loginFingerprint() == webLoginSnapshot
+                // 指纹没变但推荐本来就是空的/坏的（被验证墙挡住才去开的网页）：照样重刷救人
+                let brokenFeed = !feed.offlinePlayback && feed.items.isEmpty
+                if unchanged && !brokenFeed {
+                    DYLiveModel.log("DDWEBDISMISS login 没变，推荐不刷")
+                } else {
+                    DYLiveModel.log("DDWEBDISMISS login\(unchanged ? "没变但推荐为空" : "变了")，重读登录态刷推荐")
+                    reloadAfterLogin()
+                }
+                webLoginSnapshot = nil
+            }
         }) { t in
             DouyinWebScreen(start: t.url)
+        }
+        .onChange(of: web != nil) { _, open in
+            if open { Task { @MainActor in webLoginSnapshot = await DouyinBridge.loginFingerprint() } }
         }
         .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
         .modifier(DYSessionLostAlert { showAppLogin = true })
