@@ -320,10 +320,11 @@ final class PageLife {
     @Published var seeking = false
     var ownerID = ""
     func update(id: String, fraction: Double, seeking: Bool) {
+        let changed = ownerID != id
         ownerID = id
         let f = fraction.isFinite ? max(0, min(1, fraction)) : 0
         // 0.5% 以内的变化不发布，避免每 0.25s 都重绘整个屏幕层
-        if abs(f - self.fraction) > 0.005 || f == 0 || f == 1 { self.fraction = f }
+        if changed || abs(f - self.fraction) > 0.005 || f == 0 || f == 1 { self.fraction = f }
         if self.seeking != seeking { self.seeking = seeking }
     }
 }
@@ -1171,8 +1172,8 @@ struct PlayerPage: View {
         let target: Double = pressing ? 2 : Double(effectiveRate)
         if pressing { rateBoost = true } else if rateBoost { rateBoost = false }
         if isPlaying { seamAudio.setRate(Float(target)) } else { seamAudio.pause() }
-        let pos = seamAudio.currentMediaTime ?? p.currentTime().seconds ?? current
-        dmClock.userToggle(pos, playing: isPlaying, rate: target)
+        let pos = seamAudio.currentMediaTime ?? p.currentTime().seconds
+        dmClock.userToggle(pos.isFinite ? pos : current, playing: isPlaying, rate: target)
     }
 
     // MARK: 手势（视频区和半折叠触控板共用）

@@ -156,17 +156,7 @@ struct DYLiveLandscapeButton: View {
 
     @StateObject private var orientation = DYLiveOrientation.shared
 
-    /// 界面实际是不是横的：自己把手机横过来时方向锁是空的，但界面已经横了。
-    /// 系统旋转不会通知 SwiftUI，所以在 body 求值时读一次——页面几何一变就会重算，
-    /// 读数不会一直陈旧。
-    private var isLandscape: Bool {
-        orientation.landscape || (Self.sceneOrientation?.isLandscape ?? false)
-    }
-
-    private static var sceneOrientation: UIInterfaceOrientation? {
-        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }?.interfaceOrientation
-    }
+    let isLandscape: Bool
 
     var body: some View {
         Button {

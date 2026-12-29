@@ -236,11 +236,18 @@ enum FCFeedbackAPI {
     }
 
     /// 日志尾部（最多 1MB，从整行开始），按 App 规则脱敏
-    @MainActor static func logTail() -> Data? {
+    @MainActor static func logTail() throws -> Data? {
         guard let d = try? Data(contentsOf: FCFeedbackApp.logURL), !d.isEmpty else { return nil }
         var tail = d.suffix(1024 * 1024)
-        if tail.count < d.count, let nl = tail.firstIndex(of: 0x0A) { tail = tail[(nl + 1)...] }
-        return FCFeedbackApp.scrubLog(Data(tail))
+        if tail.count < d.count, d[tail.startIndex - 1] != 0x0A {
+            guard let nl = tail.firstIndex(of: 0x0A) else { return nil }
+            tail = tail[(nl + 1)...]
+        }
+        guard !tail.isEmpty else { return nil }
+        guard let cleaned = FCFeedbackApp.scrubLog(Data(tail)) else {
+            throw Failure(errorDescription: "无法安全处理操作日志，请关闭「附带操作日志」后重试。")
+        }
+        return cleaned
     }
 }
 
@@ -679,8 +686,8 @@ struct FCFeedbackScreen: View {
         // 服务端拿它防机器人（打开页面 3 秒内提交的丢弃）
         form.field("t", String(Int(openedAt.timeIntervalSince1970 * 1000)))
         FCFeedbackApp.log("ui 反馈 提交 图\(draft.shots.count) 视频\(draft.video?.bytes ?? 0) 日志\(attachLog ? 1 : 0)")
-        let logData = attachLog ? FCFeedbackAPI.logTail() : nil
         do {
+            let logData = attachLog ? try FCFeedbackAPI.logTail() : nil
             try draft.attach(to: &form)
             if let logData { form.file("log", "log.txt", "text/plain", logData) }
             let r = try await FCFeedbackAPI.post("api/feedback", form) { p in Task { @MainActor in upload = p } }
@@ -1056,7 +1063,7 @@ private struct FCSupplementScreen: View {
         form.field("version", FCDeviceInfo.appVersion)
         do {
             try draft.attach(to: &form)
-            if attachLog, let d = FCFeedbackAPI.logTail() { form.file("log", "log.txt", "text/plain", d) }
+            if attachLog, let d = try FCFeedbackAPI.logTail() { form.file("log", "log.txt", "text/plain", d) }
             _ = try await FCFeedbackAPI.post("api/feedback-more", form) { p in Task { @MainActor in upload = p } }
             FCFeedbackStore.shared.supplemented(record.id)
             FCFeedbackApp.log("ui 反馈 补充 \(record.id)")

@@ -39,6 +39,6 @@ struct DYRelatedSearchScreen: View {
                     })
                 }
             }
-            .fullScreenCover(item: $web) { t in DouyinWebScreen(start: t.url) }
+            .modifier(DYFeedWebPresentation(web: $web, bridge: bridge))
     }
 }

@@ -26,22 +26,21 @@ enum FCFeedbackApp {
 
     /// 上传前把用户名换成代号（只处理用户名类信息，播放内容本身公开，不改）。
     /// 已知的：本机存过的账号昵称、日志里 name=/nick=/me= 后面的值、「登录成功 <昵称>」、关注列表 first= 里的作者名。
-    @MainActor static func scrubLog(_ d: Data) -> Data {
-        guard var s = String(data: d, encoding: .utf8) else { return d }
-        var names = DYAccountStore.shared.accounts.map(\.name)
-        names = names.filter { $0.count >= 2 }.sorted { $0.count > $1.count }
-        for (i, n) in names.enumerated() { s = s.replacingOccurrences(of: n, with: "<账号\(i + 1)>") }
+    @MainActor static func scrubLog(_ d: Data) -> Data? {
+        guard var s = String(data: d, encoding: .utf8) else { return nil }
+        // 先处理字段，避免单字昵称（D、a 等）替换掉 DDCHAT、name= 等标记。
         let rules: [(String, String)] = [
-            (#"((?:^|\s)(?:name|nick|nickname|me|author)=)[^ \n]+"#, "$1<用户>"),
+            (#"((?:DDCHAT tick=|DDFOLLOW |关注 ok )[^\n]*?first=)[^\n]+"#, "$1<已隐藏>"),
             (#"(登录成功 )[^\n]+"#, "$1<用户>"),
-            (#"(DDFOLLOW [^\n]*first=)[^\n]+"#, "$1<已隐藏>"),
-            (#"(关注 ok [^\n]*first=)[^\n]+"#, "$1<用户>"),
+            (#"((?:^|\s)(?:name|nick|nickname|me|author)=)[^\n]*?(?=\s+\w+=|$)"#, "$1<用户>"),
         ]
         for (p, r) in rules {
-            if let re = try? NSRegularExpression(pattern: p, options: [.anchorsMatchLines]) {
-                s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: r)
-            }
+            guard let re = try? NSRegularExpression(pattern: p, options: [.anchorsMatchLines]) else { return nil }
+            s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: r)
         }
+        var names = DYAccountStore.shared.accounts.map(\.name)
+        names = names.filter { !$0.isEmpty }.sorted { $0.count > $1.count }
+        for (i, n) in names.enumerated() { s = s.replacingOccurrences(of: n, with: "<账号\(i + 1)>") }
         return Data(s.utf8)
     }
 }

@@ -45,8 +45,20 @@ check(feed.count("onLiveTap: tab == .recommend ? current?.live.map { l in { ente
 # 直播间下半屏不能是空 Group；右侧液态玻璃菜单
 check("padShown = on" in stage and "if on { armPad() }" not in stage, "进半折叠直接是触控板，点了才出评论")
 j = stage.index("} else if let cur = aweme {")
-check("} else {\n" in stage[j:j+1400] and "Color.black" in stage[j:j+1400], "直播间下半屏有底，触控板挂得上")
-check("overlayPreferenceValue(DYTouchpadActionsKey.self" in stage and "if padActive, aweme != nil, let actions" in stage, "触控板右侧显示菜单栏（直播间不显示）")
+pane = stage[j:stage.index(".frame(width: layout.paneSize.width", j)]
+check("} else {\n" in pane and "Color.black" in pane, "直播间下半屏有底，触控板挂得上")
+check("overlayPreferenceValue(DYTouchpadActionsKey.self" in stage and "if padActive, let actions, actions.id == aweme?.id" in stage, "触控板右侧显示菜单栏（直播间不显示）")
 check(feed.count("preference(key: DYTouchpadActionsKey.self") == 2, "两种视频页都交出按钮栏")
 check("ddMediaGlassCapsule()))" in feed, "经典按钮栏包液态玻璃")
+check("isCurrent && touchpadEngaged ? DYTouchpadActions" in feed, "经典上下分屏仍给触控板提供评论键")
+check("followCommentItem" not in feed and feed.count("followList.selectedItem(followCurrentID)") == 2,
+      "关注页不保留独立的旧评论对象，两套布局按播放 ID 取当前作品")
+check("railProgress.ownerID == aweme.id" in stage and "if aweme.images.isEmpty" in stage,
+      "不跨作品展示进度，图集不展示视频进度")
+gallery = (R / "DYGalleryMusic.swift").read_text()
+check("DYTouchpadLink.shared.gallery?.togglePause()" in stage and "isActive && touchpadEngaged" in gallery,
+      "上下屏操作同一个图集配乐播放器")
+duo = (R / "DouyinDuoLayout.swift").read_text()
+check("allowsResident: !searchPresented)" in duo and "offline.library.commentHint" in duo,
+      "断网不禁用折痕布局，面板只显示离线提示")
 sys.exit(1 if fails else 0)

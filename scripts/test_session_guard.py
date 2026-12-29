@@ -24,7 +24,11 @@ for ok_url in ['https://www.douyin.com/passport/token/beat/web/', 'https://www.d
 src = {f: (root / 'DouDuo' / f).read_text() for f in ['DouyinFeedView.swift', 'DouyinWebView.swift', 'DouyinLiveChat.swift', 'DouyinMessages.swift', 'DouDuoApp.swift', 'DYAccounts.swift', 'DYAppLogin.swift', 'DYRelogin.swift']}
 check('DYLogoutBlock.install(in: cfg)  // 后台签名页' in src['DouyinFeedView.swift'], 'signing page blocks logout')
 check(re.search(r'if isChat \{\s*//[^\n]*\n\s*DYLogoutBlock.install\(in: cfg\)', src['DouyinWebView.swift']) is not None, 'chat web blocks logout (only chat)')
-check('DYLogoutBlock.install(in: cfg)\n        web = WKWebView' in src['DouyinLiveChat.swift'], 'live chat blocks logout')
+factory = src['DouyinLiveChat.swift'].split('private static func makeWeb(', 1)[1].split('private func adopt(', 1)[0]
+check('cfg.websiteDataStore = guest ? .nonPersistent() : .default()' in factory,
+      'live guest and logged-in chat use different stores')
+check(0 <= factory.find('DYLogoutBlock.install(in: cfg)') < factory.find('WKWebView(frame:')
+      and 'configuration: cfg)' in factory, 'live chat blocks logout before either web view is created')
 check('DYLogoutBlock.install(in: config)' in src['DouyinMessages.swift'], 'forward page blocks logout')
 check('DYSessionWatch.shared.start()' in src['DouDuoApp.swift'], 'watch starts at launch')
 check('DYSessionWatch.shared.suppressed += 1' in src['DYAccounts.swift'], 'app sign-out/switch suppresses alert')

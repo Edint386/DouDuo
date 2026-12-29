@@ -16,6 +16,7 @@ private final class DYWeakScriptHandler: NSObject, WKScriptMessageHandler {
 /// 直播间账号模式：游客模式下弹幕页用独立存储，不带任何登录 cookie，也不允许点赞/发言。
 enum DYLiveAccountMode {
     static let key = "douyin_live_guest_v1"
+    static var isGuest: Bool { UserDefaults.standard.bool(forKey: key) }
 }
 
 @MainActor
@@ -47,7 +48,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     @Published private(set) var canSendNatively = false
     private(set) var web: WKWebView
     /// 游客模式：弹幕页用独立的非持久化存储，不带登录 cookie；点赞 / 发言一律关闭
-    private(set) var guest = UserDefaults.standard.bool(forKey: DYLiveAccountMode.key)
+    private(set) var guest = DYLiveAccountMode.isGuest
     /// 换了 WebView 实例（切换账号模式）时自增，宿主据此重新挂载
     @Published private(set) var webGeneration = 0
     private var timer: Timer?
@@ -106,6 +107,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         pendingLikes = 0
         likeFlushTask?.cancel()
         likeFlushTask = nil
+        web.configuration.userContentController.removeScriptMessageHandler(forName: Self.imHandler)
         close()
         adopt(Self.makeWeb(guest: on, delegate: self))
         return true
@@ -153,21 +155,23 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
             canSendNatively = false
             return
         }
+        let token = generation
         Task { [weak self] in
             let logged = await DYNativeCookies.loggedIn()
             let ok = DYNative.enabled && DYNative.liveWriteEnabled && logged
-            guard let self, self.room == webRid else { return }
+            guard let self, self.generation == token, !self.guest else { return }
             self.canSendNatively = ok
         }
     }
 
     /// 在官网编辑器提交，并等待 /webcast/room/chat/ 的真实业务确认；不自动重试。
     func send(_ text: String) async -> String? {
-        if guest { return "游客模式下不能发言" }
+        if guest || DYLiveAccountMode.isGuest { return "游客模式下不能发言" }
         guard let targetRoom = room else { return "评论区连接中，请稍后再试" }
         let token = generation
         // 先走原生直发（跟发评论同一套签名），失败再回到网页里由官方编辑器提交
         if DYNative.enabled, DYNative.liveWriteEnabled, let rid = await resolveNativeRoomID() {
+            guard generation == token, !DYLiveAccountMode.isGuest else { return "直播间或观看模式已切换，已取消发言" }
             let outcome = await DYNative.sendLiveChat(roomID: rid, webRID: targetRoom, content: text)
             guard room == targetRoom, generation == token else {
                 return "直播间已切换，原发言结果未确认，请勿连续重发"
@@ -194,6 +198,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
             }
         }
         do {
+            guard generation == token, !DYLiveAccountMode.isGuest else { return "直播间或观看模式已切换，已取消发言" }
             let raw = try await web.callAsyncJavaScript(Self.sendJS, arguments: ["text": text], contentWorld: .page)
             guard room == targetRoom, generation == token else { return "直播间已切换，原发言结果未确认，请勿连续重发" }
             guard let string = raw as? String, let data = string.data(using: .utf8),
@@ -218,7 +223,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     /// 返回需要给用户看的提示（目前只有未登录）；其余情况返回 nil。
     func like() async -> String? {
         guard let targetRoom = room else { return nil }
-        if guest { DYLiveModel.log("DDLIKE live state=skipped why=guest"); return nil }
+        if guest || DYLiveAccountMode.isGuest { DYLiveModel.log("DDLIKE live state=skipped why=guest"); return nil }
         pendingLikes += 1
         scheduleLikeFlush(for: targetRoom)
         if (await DYNativeCookies.load()).map["sessionid"].map({ $0.isEmpty }) ?? true {
@@ -242,7 +247,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         likeFlushTask = nil
         guard room == targetRoom else { pendingLikes = 0; return }
         // 游客模式点赞一律丢弃：攒赞窗口内切了游客也不能漏出去（like() 入口拦截之外的兜底）
-        if guest { pendingLikes = 0; DYLiveModel.log("DDLIKE live state=skipped why=guest-flush"); return }
+        if guest || DYLiveAccountMode.isGuest { pendingLikes = 0; DYLiveModel.log("DDLIKE live state=skipped why=guest-flush"); return }
         let count = min(pendingLikes, 15)   // 官网单次也有上限；超出的丢弃，不攒成大包触发风控
         pendingLikes = 0
         guard count > 0 else { return }
@@ -264,7 +269,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
             if rid != nil || room != targetRoom { break }
             try? await Task.sleep(nanoseconds: 400_000_000)
         }
-        guard let rid, room == targetRoom, generation == token else {
+        guard let rid, room == targetRoom, generation == token, !DYLiveAccountMode.isGuest else {
             DYLiveModel.log("DDLIKE live state=skipped why=no-room-id count=\(count)")
             return
         }
@@ -421,7 +426,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     static let imHandler = "ddLiveIM"
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == Self.imHandler, let body = message.body as? [String: Any],
+        guard message.webView === web, message.name == Self.imHandler, let body = message.body as? [String: Any],
               let kind = body["k"] as? String else { return }
         if kind == "open" {
             DYLiveModel.log("DDLIVEIM ws-open after=\(String(format: "%.2f", ProcessInfo.processInfo.systemUptime - openedAt))s")
@@ -451,35 +456,23 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         logShapes(raw: raw, kind: kind)
         #endif
         guard !events.isEmpty else { return }
-        Task {
-            for event in events {
-                for badge in event.badges {
-                    if let u = URL(string: badge.url), ImageCache.shared.memoryCached(u) == nil {
-                        _ = await ImageCache.shared.load(u)
-                    }
-                }
-            }
+        for event in events {
+            for badge in event.badges { DYLiveBadgeImages.shared.prepareIfNeeded(badge) }
         }
         if !imActive {
             imActive = true
             DYLiveModel.log("DDLIVEIM active room=\(room ?? "-") guest=\(guest ? 1 : 0) (页面文字停用)")
         }
-        logGiftDiagnostics(events)
         let (list, passing) = DYLiveIM.split(events)
         if !list.isEmpty { messages = DYLiveIM.merge(messages, list) }
         if let passing { ticker = passing }
     }
 
-    private func logGiftDiagnostics(_ events: [DYLiveIMEvent]) {
-        guard let room else { return }
-        let gifts = events.filter { $0.kind == .gift }
-        guard !gifts.isEmpty else {
-            if ticks % 30 == 0, !imMethodCounts.isEmpty {
-                let giftFrames = imMethodCounts["WebcastGiftMessage"] ?? 0
-                DYLiveModel.log("DDLIVEIM summary room=\(room) guest=\(guest ? 1 : 0) events=\(imEventCounts.values.reduce(0, +)) giftFrames=\(giftFrames) giftEvents=\(imEventCounts["gift"] ?? 0) methods=\(imMethodCounts.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: ","))")
-            }
-            return
-        }
+    private func logIMSummary() {
+        guard let room, !imMethodCounts.isEmpty else { return }
+        let giftFrames = imMethodCounts["WebcastGiftMessage"] ?? 0
+        let methods = imMethodCounts.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: ",")
+        DYLiveModel.log("DDLIVEIM summary room=\(room) guest=\(guest ? 1 : 0) events=\(imEventCounts.values.reduce(0, +)) giftFrames=\(giftFrames) giftEvents=\(imEventCounts["gift"] ?? 0) methods=\(methods)")
     }
 
     #if DEBUG
@@ -607,6 +600,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         timer?.invalidate(); timer = nil
         generation = UUID()
         room = nil
+        canSendNatively = false
         composer = .loading
         nativeRoomID = nil
         nativeRoomFor = nil
@@ -625,6 +619,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
 
     private func poll() {
         ticks += 1
+        if ticks.isMultiple(of: 30) { logIMSummary() }
         let token = generation
         let script = "({items: \(Self.pollJS), state: \(Self.composerStateJS)})"
         web.evaluateJavaScript(script) { [weak self] r, _ in
@@ -656,7 +651,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
             }
             self.composer = current
             if self.ticks % 10 == 1 {
-                DYLiveModel.log("DDCHAT tick=\(self.ticks) new=\(arr.count) first=\(arr.first?.joined(separator: "：") ?? "-")")
+                DYLiveModel.log("DDCHAT tick=\(self.ticks) new=\(arr.count)")
                 #if DEBUG
                 if arr.isEmpty || ProcessInfo.processInfo.environment["DOUDUO_CHATPROBE"] == "1" {
                     self.web.evaluateJavaScript(Self.diagJS) { d, _ in DYLiveModel.log("DDCHAT diag \(String(describing: d ?? "nil").prefix(3200))") }
@@ -782,24 +777,44 @@ final class DYLiveBadgeImages: ObservableObject {
     private struct Key: Hashable { let badge: DYLiveBadge; let trailing: Trailing }
     private var images: [Key: UIImage] = [:]
     private var imageOrder: [Key] = []
-    private var pending: Set<DYLiveBadge> = []
-    private var failed: Set<DYLiveBadge> = []
+    private enum Preparation { case downloading, rendering }
+    private var pending: [DYLiveBadge: Preparation] = [:]
+    // 短时压住坏地址的重复请求。原图被其他入口补齐时不必等到冷却结束。
+    private var retryAfter = DYLiveIM.DYBoundedCache<DYLiveBadge, Date>(capacity: 200)
 
     func image(for b: DYLiveBadge, trailing: Trailing) -> UIImage? {
         if let img = images[Key(badge: b, trailing: trailing)] { return img }
-        if !failed.contains(b), !pending.contains(b) {
-            pending.insert(b)
-            Task { await prepare(b) }
-        }
+        prepareIfNeeded(b)
         return nil
     }
 
-    private func prepare(_ b: DYLiveBadge) async {
-        defer { pending.remove(b) }
-        guard let url = URL(string: b.url), let art = await ImageCache.shared.load(url),
-              let drawn = draw(b, art: art) else {
-            failed.insert(b); return
+    func prepareIfNeeded(_ b: DYLiveBadge) {
+        guard images[Key(badge: b, trailing: .none)] == nil,
+              pending[b] != .rendering, let url = URL(string: b.url) else { return }
+        // 别处已补齐原图时，直接进入渲染，不能被先前还在等网络的任务挡住。
+        if let art = ImageCache.shared.memoryCached(url) {
+            pending[b] = .rendering
+            Task { render(b, art: art) }
+            return
         }
+        guard pending[b] == nil else { return }
+        if let until = retryAfter.value(for: b), until > Date() { return }
+        pending[b] = .downloading
+        Task {
+            let downloaded = await ImageCache.shared.load(url)
+            guard pending[b] == .downloading else { return }
+            guard let art = downloaded ?? ImageCache.shared.memoryCached(url) else {
+                pending[b] = nil
+                retryAfter.insert(Date().addingTimeInterval(10), for: b)
+                return
+            }
+            render(b, art: art)
+        }
+    }
+
+    private func render(_ b: DYLiveBadge, art: UIImage) {
+        defer { pending[b] = nil }
+        guard let drawn = draw(b, art: art) else { return }
         for t in Trailing.allCases {
             // 与原来 HStack 的间距一致：徽章之间 3pt，最后一个徽章和昵称之间 4pt
             let pad: CGFloat = switch t { case .none: 0; case .gap: 3; case .beforeName: 4 }
@@ -871,6 +886,8 @@ struct DYLiveChatScrollGeometry: Equatable {
     var offsetY: CGFloat
     var containerHeight: CGFloat
     var bottomInset: CGFloat
+
+    var overflows: Bool { contentHeight > containerHeight - bottomInset }
 }
 
 /// 弹幕底部跟随的记忆。放在引用对象里：滚动回调每一帧都会来，
@@ -951,6 +968,7 @@ struct DYLiveChatOverlay: View {
     /// 气泡内边距从 4 收到 3、行距从 5 收到 3 后同步下调，否则固定高度会裁掉最后一行。
     static let rowHeight: CGFloat = 27
     @State private var userWantsBottom = true
+    @State private var canScroll = false
     @State private var followMemory = DYLiveChatFollowMemory()
     @ObservedObject private var emoji = DYEmojiStore.shared
     @ObservedObject private var badgeImages = DYLiveBadgeImages.shared
@@ -1001,6 +1019,10 @@ struct DYLiveChatOverlay: View {
                                          containerHeight: geo.containerSize.height,
                                          bottomInset: geo.contentInsets.bottom)
             } action: { _, geometry in
+                if canScroll != geometry.overflows {
+                    canScroll = geometry.overflows
+                    if !canScroll { onChatTouch(false) }
+                }
                 let wants = followMemory.update(geometry: geometry, userDriven: followMemory.userDriven)
                 if userWantsBottom != wants {
                     userWantsBottom = wants
@@ -1053,7 +1075,7 @@ struct DYLiveChatOverlay: View {
         .clipped()
         .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.3),
                                      .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom))
-        .allowsHitTesting(messages.count > rows)
+        .allowsHitTesting(canScroll)
         .onDisappear { onChatTouch(false) }
         .accessibilityIdentifier("live.chat")
     }

@@ -567,6 +567,22 @@ struct DYLiveEnterStreams: Equatable {
     var ownerUID: String? = nil
     var portrait: Bool? = nil
 
+    /// 场次号 room_id_str 不能当成网页路径。只接受网页号字段。
+    static func webRoomID(in object: [String: Any]) -> String? {
+        func find(_ node: [String: Any], depth: Int) -> String? {
+            for key in ["web_rid", "webRid"] {
+                let raw = (node[key] as? String) ?? (node[key] as? NSNumber)?.stringValue
+                if let raw, !raw.isEmpty, raw != "0" { return raw }
+            }
+            guard depth < 5 else { return nil }
+            for key in ["room", "roomInfo", "room_info", "liveRoom", "live_room", "owner", "user", "data"] {
+                if let child = node[key] as? [String: Any], let rid = find(child, depth: depth + 1) { return rid }
+            }
+            return nil
+        }
+        return find(object, depth: 0)
+    }
+
     /// 回包里的房间状态：2 在播，4 已下播；回包不对返回 nil
     static func roomStatus(_ data: Data) -> Int? {
         guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -618,7 +634,7 @@ struct DYLiveEnterStreams: Equatable {
         let stats = room["stats"] as? [String: Any]
         let viewers = (stats?["user_count_str"] as? String) ?? (room["user_count_str"] as? String)
         let owner = room["owner"] as? [String: Any]
-        let webRid = (owner?["web_rid"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let webRid = webRoomID(in: room)
         let avatarList = (owner?["avatar_thumb"] as? [String: Any])?["url_list"] as? [String]
         let ownerSec = (owner?["sec_uid"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let ownerUID = (owner?["id_str"] as? String) ?? ((owner?["id"] as? NSNumber)?.stringValue)
@@ -928,6 +944,11 @@ enum DYFollowLiveLogicTests {
         check(DYLiveEnterStreams.parse(enter(encrypted: true))?.flv.isEmpty == true, "加密流不要")
         check(DYLiveEnterStreams.parse(enter(sameURL: false))?.flv.isEmpty == true, "URL 必须完全一致")
         check(DYLiveEnterStreams.parse(enter(bitrate: 0))?.flv.isEmpty == true, "码率为 0 不算视频")
+        let profile: [String: Any] = ["data": ["room_id_str": "7777777777777777777",
+                                                   "room": ["owner": ["web_rid": "112233445566"]]]]
+        check(DYLiveEnterStreams.webRoomID(in: profile) == "112233445566", "内层网页号优先于场次号")
+        check(DYLiveEnterStreams.webRoomID(in: ["room_id_str": "7777777777777777777"]) == nil, "单独的场次号不能作为网页号")
+        check(DYLiveEnterStreams.webRoomID(in: ["web_rid": "0", "owner": ["webRid": 1234]]) == "1234", "忽略无效值，兼容数字网页号")
         let withOrigin = DYLiveEnterStreams.parse(enter(group: "origin"))
         check(withOrigin?.flv["ORIGION"] == "https://example.invalid/s_hd.flv?sign=fixture", "原画档补进 FLV")
         check(DYLiveEnterStreams.parse(enter(codec: "h265", group: "origin"))?.flv["ORIGION"] == nil, "H.265 的原画不补")

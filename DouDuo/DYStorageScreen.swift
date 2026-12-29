@@ -92,7 +92,7 @@ struct DYStorageScreen: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("清除缓存和诊断日志，保留离线视频。")
+            Text("清除缓存、当前诊断日志及本机历史归档，保留离线视频。")
         }
     }
 

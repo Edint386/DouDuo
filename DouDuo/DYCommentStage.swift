@@ -103,6 +103,7 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                             .environment(\.dyTouchpadEngaged, padActive)
                             .opacity(padActive ? 0 : 1)
                             .allowsHitTesting(!padActive)
+                            .accessibilityHidden(padActive)
                             .background(DYTouchSniffer { lastTouch = Date() })
                     } else {
                         // 刷到直播间：没有评论。⚠️ 这里不能空着——空 Group 上挂的 frame / overlay（触控板）整块不渲染，
@@ -117,8 +118,8 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                     if padActive {
                         DYTouchpadPane(onTap: {
                             if liveHere { DYLiveModel.log("DDTOUCHPAD tap → 进直播间"); onLiveTap?(); return }
-                            // 单击 = 暂停/播放（2026-12 用户实测改）；回评论走右侧按钮栏的评论键
-                            DYTouchpadLink.shared.player?.togglePlay()
+                            if aweme?.images.isEmpty == false { DYTouchpadLink.shared.gallery?.togglePause() }
+                            else { DYTouchpadLink.shared.player?.togglePlay() }
                         }, onPage: onPage, hint: liveHere ? "轻点进入直播间" : nil, danmakuTopInset: liveHere ? 16 : 68)
                         .transition(.opacity)
                     }
@@ -131,6 +132,7 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                         DYHalfFoldInfoStrip(aweme: cur)
                             .background(.ultraThinMaterial.opacity(0.92), in: .rect(cornerRadius: 14))
                             .padding(.leading, 14)
+                            .padding(.trailing, 76 + layout.trailingInset)
                             .padding(.bottom, 14)
                     }
                 }
@@ -157,7 +159,7 @@ struct DYCommentStage<Feed: View, Author: View>: View {
         }
         .frame(width: w, height: h, alignment: .topLeading)
         .overlayPreferenceValue(DYTouchpadActionsKey.self, alignment: .topLeading) { actions in
-            if padActive, aweme != nil, let actions {
+            if padActive, let actions, actions.id == aweme?.id {
                 actions.view
                     .fixedSize()
                     .padding(.trailing, 12 + layout.trailingInset)
@@ -165,6 +167,7 @@ struct DYCommentStage<Feed: View, Author: View>: View {
                     .padding(.leading, layout.paneOrigin.x)
                     .padding(.top, layout.paneOrigin.y)
                     .transition(.opacity)
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("douyin.touchpad.rail")
             }
         }
@@ -314,8 +317,7 @@ private struct DDPaneClipShape: Shape {
     }
 }
 
-/// 半折叠下半屏顶部的作者信息条（2026-12 用户要求）：头像昵称 + 标题一行 + 播放进度。
-/// 评论打开和触控板状态都常驻；头像/昵称点击进作者主页（复用评论作者环境键）。
+/// 触控板左下角的作者与标题。视频进度只属于当前作品，图集不显示视频进度。
 private struct DYHalfFoldInfoStrip: View {
     let aweme: DYAweme
     @Environment(\.dyOpenCommentAuthor) private var openAuthor
@@ -344,15 +346,18 @@ private struct DYHalfFoldInfoStrip: View {
                 Text(aweme.desc).font(.caption).foregroundStyle(.themeTextSecondary).lineLimit(1)
                     .accessibilityIdentifier("douyin.halffold.title")
             }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.primary.opacity(0.12))
-                    Capsule().fill(Color.white.opacity(0.75))
-                        .frame(width: max(0, geo.size.width * railProgress.fraction))
+            if aweme.images.isEmpty {
+                let fraction = railProgress.ownerID == aweme.id ? railProgress.fraction : 0
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.primary.opacity(0.12))
+                        Capsule().fill(Color.white.opacity(0.75))
+                            .frame(width: max(0, geo.size.width * fraction))
+                    }
                 }
+                .frame(height: 2.5)
+                .accessibilityIdentifier("douyin.halffold.progress")
             }
-            .frame(height: 2.5)
-            .accessibilityIdentifier("douyin.halffold.progress")
         }
         .padding(.horizontal, 14)
         .padding(.top, 10)

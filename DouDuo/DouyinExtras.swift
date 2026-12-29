@@ -38,6 +38,13 @@ struct DYUser: Decodable, Equatable {
     /// 正在直播时的数字房间号（room_id）；没在播是空串。主页头像据此显示「直播中」。
     /// 可选：老缓存 / 不返回该字段的接口回包缺这个键时不能整体解码失败。
     let liveRoomID: String?
+    var liveWebRID: String? = nil
+    var isLive: Bool {
+        [liveWebRID, liveRoomID].contains { value in
+            guard let value else { return false }
+            return !value.isEmpty && value != "0"
+        }
+    }
     /// 仅「我的」页使用。作者页不读取，避免把别人的封面画进当前资料卡。
     let cover: String?
 }
@@ -689,15 +696,15 @@ extension DouyinBridge {
     const umap = u => u ? ({ name: u.nickname || '', avatar: first(u.avatar_larger) || first(u.avatar_thumb), signature: u.signature || '',
       secUid: u.sec_uid || '', uid: u.uid ? String(u.uid) : '', followers: u.follower_count || u.mplatform_followers_count || 0, following: u.following_count || 0,
       likes: u.total_favorited || 0, works: u.aweme_count || 0, ip: u.ip_location || null,
-      liveRoomID: (() => {
-        // 用户对象里直播字段分两套：room_id 是开播会话号，web_rid 才是直播间页 URL 用的那串。
-        // room_data 是个 JSON 字符串，里面带 web_rid，优先取它。
-        const rd = u.room_data || u.room_data_str;
-        if (typeof rd === 'string' && rd) {
-          try { const o = JSON.parse(rd); const w = o.web_rid || (o.owner && o.owner.web_rid); if (w) return String(w); } catch (e) {}
+      liveRoomID: String(u.room_id_str || u.room_id || ''),
+      liveWebRID: (() => {
+        let rd = u.room_data || u.room_data_str;
+        if (typeof rd === 'string') {
+          try { rd = JSON.parse(rd); } catch (e) { rd = null; }
         }
-        if (u.web_rid) return String(u.web_rid);
-        return u.room_id_str || (u.room_id ? String(u.room_id) : '');
+        const ids = [rd && rd.web_rid, rd && rd.owner && rd.owner.web_rid, u.web_rid];
+        const rid = ids.find(id => id && String(id) !== '0');
+        return rid ? String(rid) : '';
       })(),
       cover: coverOf(u.cover_url) || coverOf(u.white_cover_url) }) : null;
     """#
@@ -1453,6 +1460,7 @@ struct DYListPlayer: View {
     let loadMore: (() async -> [DYAweme])?
     let loadOlder: (() async -> [DYAweme])?
     let onAuthor: (DYAweme) -> Void
+    @Environment(\.dyOpenLiveRoom) private var openLiveRoom
     @Environment(\.dismiss) private var dismiss
     @State private var preloader = DYPreloader()
     @State private var showComments = false
@@ -1538,9 +1546,7 @@ struct DYListPlayer: View {
     var body: some View {
         DYCommentPlayerLayout(bridge: bridge, aweme: current, showComments: $showComments, focus: commentFocus,
                               onBack: { dismiss() }, backIdentifier: offlineLibrary ? "offline.library.close" : "douyin.list.back",
-                              // 离线库也走折痕布局（用户实测：半折叠/书本式下视频横跨折痕被切两半）。
-                              // 离线没网时面板区是黑的（commentItem 为 nil 不渲染面板），视频几何正确优先。
-                              allowsComments: allowsOnlineActions, allowsResidentComments: true) { insets in
+                              allowsComments: allowsOnlineActions) { insets in
             ZStack(alignment: .topLeading) {
                 Color.ddBackground.ignoresSafeArea()
                 pager(insets)
@@ -1651,7 +1657,7 @@ struct DYListPlayer: View {
             DYSettingsScreen()
                 .onAppear { DDPlayback.shared.pauseAll(reason: .cover) }   // 设置页也停掉视频
         }
-        .fullScreenCover(item: $web) { t in DouyinWebScreen(start: t.url) }
+        .modifier(DYFeedWebPresentation(web: $web, bridge: bridge))
         .modifier(DYCollectPromptHost(owner: .list))
         .sheet(item: $authorSheet, onDismiss: { if !offlineLibrary { DDPlayback.shared.releaseCover() } }) { a in
             NavigationStack {
@@ -1662,6 +1668,14 @@ struct DYListPlayer: View {
             }
             .onAppear { if !offlineLibrary { DDPlayback.shared.pauseAll(reason: .cover) } }
         }
+        .environment(\.dyOpenLiveRoom, openLiveRoom.map { open in
+            { room in
+                searchSession = nil
+                authorSheet = nil
+                dismiss()
+                open(room)
+            }
+        })
     }
 
     @ViewBuilder private func pager(_ insets: EdgeInsets) -> some View {
@@ -3231,8 +3245,7 @@ struct DYUserHeader: View {
     var onLive: (() -> Void)? = nil
     /// 自己的主页：名字旁加倒三角，点开账号管理（同官方 App）
     var onAccounts: (() -> Void)? = nil
-    private var liveRoomID: String { user.liveRoomID ?? "" }
-    private var isLive: Bool { !liveRoomID.isEmpty && liveRoomID != "0" }
+    private var isLive: Bool { user.isLive }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 14) {
@@ -3352,7 +3365,7 @@ struct DYAuthorScreen: View {
     @State private var blockBusy = false
     @State private var confirmBlock = false
     @State private var player: DYAuthorPlay?
-    @State private var liveOpening = false
+    @State private var liveOpening: Task<Void, Never>?
     @State private var liveError: String?
 
     var body: some View {
@@ -3379,10 +3392,17 @@ struct DYAuthorScreen: View {
             if let followMsg {
                 Text(followMsg).font(.caption2).foregroundStyle(.orange)
             }
+            if liveOpening != nil {
+                HStack {
+                    ProgressView("正在进入直播间…").controlSize(.small)
+                    Button("取消", action: cancelLiveOpening)
+                }.font(.caption)
+            }
             if let liveError {
                 Text(liveError).font(.caption2).foregroundStyle(.orange)
             }
             DYGrid(items: posts, hasMore: hasMore, loading: loading, error: postErr, onLoadMore: { requestMore() }, onOpen: { i in
+                cancelLiveOpening()
                 onWorkPresentationChange?(true)
                 player = DYAuthorPlay(playback: DYListPlayback(items: posts, start: i))
             }, focusID: recentID)
@@ -3395,6 +3415,8 @@ struct DYAuthorScreen: View {
         .dyEdgeBack(enabled: edgeBackEnabled) { close() }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("douyin.author.panel")
+        .onDisappear(perform: cancelLiveOpening)
+        .onChange(of: author.id) { _, _ in cancelLiveOpening() }
         .navigationBarBackButtonHidden()
         .toolbar(.hidden, for: .tabBar)
         .toolbar(.visible, for: .navigationBar)
@@ -3449,43 +3471,33 @@ struct DYAuthorScreen: View {
         }
     }
 
-    /// 主页头像点进直播间：资料接口只回数字 room_id，先换出线路和 web_rid。
+    private func cancelLiveOpening() {
+        liveOpening?.cancel()
+        liveOpening = nil
+    }
+
     private func openLive(_ u: DYUser) {
-        let roomID = u.liveRoomID ?? ""
-        guard !roomID.isEmpty, roomID != "0", !liveOpening else { return }
-        liveOpening = true
+        guard u.isLive, liveOpening == nil, player == nil else { return }
+        guard let open = openLiveRoom else {
+            liveError = "当前入口打不开直播间，请从直播页进入"
+            return
+        }
         liveError = nil
-        Task {
-            let found = await DYLiveEnterClient.room(fromAnyID: roomID, fallbackName: u.name, fallbackAvatar: u.avatar)
-            guard let found else {
-                liveOpening = false
+        liveOpening = Task { @MainActor in
+            let result = await DYLiveEnterClient.room(for: u)
+            guard !Task.isCancelled, player == nil, user?.secUid == u.secUid else { return }
+            liveOpening = nil
+            guard let room = result else {
                 liveError = "进不去这个直播间，可能已经下播了"
                 return
             }
-            // 主页给的编号常常不是弹幕页要的网页编号。没有它，视频会切到这个房间、
-            // 弹幕却留在上一个房间。主播之前在直播列表里出现过的话，上面已经补上了；
-            // 否则用登录态查一次（只读查询，不会算作进入直播间）。
-            let room: DYLiveRoom
-            if found.webRid.isEmpty, DYNative.enabled,
-               let anchorSec = found.ownerSec ?? u.secUid as String?,
-               case .success(let webRid) = await DYNative.anchorRoomID(secUID: anchorSec) {
-                room = DYLiveEnterClient.roomBySettingRoomID(webRid, on: found)
-            } else {
-                room = found
-            }
-            liveOpening = false
             guard !room.webRid.isEmpty else {
-                DYLiveModel.log("DDAUTHOR open-live room=\(room.id.suffix(6)) webRid=- blocked=1")
-                liveError = "暂时拿不到这个直播间的弹幕地址。可以先到直播页刷到这个主播再进，或确认已登录后重试。"
+                liveError = "暂时拿不到这个直播间的弹幕地址，请稍后重试。"
                 return
             }
-            DYLiveModel.log("DDAUTHOR open-live room=\(room.id.suffix(6)) webRid=ok")
-            if let open = openLiveRoom {
-                close()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { open(room) }
-            } else {
-                liveError = "当前入口打不开直播间，请从直播页进入"
-            }
+            // 关掉当前主页并同步交给直播频道，不留下延时执行、无法取消的跳转。
+            close()
+            open(room)
         }
     }
 
@@ -3508,7 +3520,10 @@ struct DYAuthorScreen: View {
         DYLiveModel.log("DDAUTHOR recent not found id=\(id) n=\(posts.count)")
     }
 
-    private func close() { if let onClose { onClose() } else { dismiss() } }
+    private func close() {
+        cancelLiveOpening()
+        if let onClose { onClose() } else { dismiss() }
+    }
     /// 经典模式右半屏博主窗格（onClose 由宿主给）左缘是分界线，不挂边缘返回
     private var edgeBackEnabled: Bool { onClose == nil }
 
@@ -3762,7 +3777,7 @@ struct DYFollowFeed: View {
                   abs(value.translation.width) > abs(value.translation.height) * 1.2 else { return }
             onShowRecommendations?()
         })
-        .task {
+        .task(id: ObjectIdentifier(m)) {
             // 进关注页先收掉可能残留的沉浸/清屏状态，保证顶部页签和右侧按钮都在。
             DYImmersiveState.shared.on = false
             #if DEBUG
@@ -3775,6 +3790,7 @@ struct DYFollowFeed: View {
             }
             #endif
             if m.items.isEmpty { await m.loadMore() }
+            guard !Task.isCancelled else { return }
             // 进关注就把第二页也拉回来：原来要划到第 5 条才补，前几条滑动时常常还没下一条可播。
             if m.hasMore { Task { await m.loadMore() } }
             let restored = DYFollowFeedSelection.restored(preserved: currentID.wrappedValue, ids: m.items.map(\.id))
@@ -3898,6 +3914,12 @@ struct DYFollowFeed: View {
 final class DYPagedModelHolder: ObservableObject {
     private var m: DYPagedModel?
     private var sub: Any?
+    /// 评论、下屏作者条和播放器按同一个选中 ID 读取。切换频道或清空列表时不沿用旧作品。
+    func selectedItem(_ id: String?) -> DYAweme? {
+        guard let id else { return nil }
+        return m?.items.first { $0.id == id }
+    }
+
     func model(_ b: DouyinBridge) -> DYPagedModel {
         if let m { return m }
         let n = DYPagedModel { cur in try await b.followFeed(cursor: cur) }

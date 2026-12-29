@@ -77,6 +77,10 @@ func update(_ memory: DYLiveChatFollowMemory, height: CGFloat, offset: CGFloat, 
     memory.update(geometry: geometry(height, offset, container, inset: inset), userDriven: memory.userDriven)
 }
 
+// 只看实际内容高度，少量多行弹幕也可进入历史。
+check(geometry(376, 160, 216).overflows, "6 条长弹幕已溢出")
+check(!geometry(216, 0, 216).overflows, "刚好放下时让外层处理翻页")
+check(geometry(210, 4, 216, inset: 10).overflows, "计入底部遮挡")
 let memory = DYLiveChatFollowMemory()
 
 // 初始在底部，静止帧不得改变状态

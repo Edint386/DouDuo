@@ -891,7 +891,6 @@ struct DYCommentPlayerLayout<Video: View>: View {
     var onBack: () -> Void
     var backIdentifier = "douyin.list.back"
     var allowsComments = true
-    var allowsResidentComments = true
     @AppStorage(DDChromeMode.key) private var chromeModeRaw = DDChromeMode.classic.rawValue
     @Environment(\.dySearchPresented) private var searchPresented
     @Environment(\.dyStacksLandscapeComments) private var stacksLandscapeComments
@@ -956,8 +955,9 @@ struct DYCommentPlayerLayout<Video: View>: View {
                 ? DYInlineCommentPlacement(geo, aweme: commentItem, enabled: presentsLandscapeComments,
                                           showsCaption: captionItem != nil, usesCompactPanel: stacksLandscapeComments)
                 : nil
+            // 视频避开折痕与是否联网是两件事。断网只关闭在线面板和操作。
             let layout = DYCommentPaneMetrics(geo, isPresented: showsComments && placement == nil,
-                                              allowsResident: !searchPresented && allowsComments && allowsResidentComments)
+                                              allowsResident: !searchPresented)
             ZStack(alignment: .topLeading) {
                 video(geo.safeAreaInsets)
                     .environment(\.dyStandaloneBack, onBack)
@@ -969,6 +969,19 @@ struct DYCommentPlayerLayout<Video: View>: View {
                     .environment(\.dyRestrictsPlaybackToPane, layout.showsPane && layout.sideBySide)
                     // 侧栏评论时裁边：播放器环境光底铺满整屏，会盖住右侧评论栏（同推荐页 DYCommentStage）
                     .modifier(DDClipIf(on: layout.showsPane && layout.sideBySide))
+                // 常驻面板会收起随视频显示的整栏操作。非经典模式没有系统导航栏，独立保留返回。
+                if layout.resident, !usesClassicLayout {
+                    Button(action: onBack) {
+                        Image(systemName: "chevron.backward")
+                            .font(.headline).frame(width: 44, height: 44)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("返回")
+                    .accessibilityIdentifier(backIdentifier)
+                    .padding(12)
+                    .frame(width: layout.videoSize.width, height: layout.videoSize.height, alignment: .topLeading)
+                }
                 if layout.showsPane, let aweme = commentItem {
                     DYCommentPanel(bridge: bridge, aweme: aweme,
                                    onClose: layout.resident && captionItem == nil ? nil : { showComments = false },
@@ -983,6 +996,12 @@ struct DYCommentPlayerLayout<Video: View>: View {
                         }
                         .offset(x: layout.paneOrigin.x, y: layout.paneOrigin.y)
                         .accessibilityIdentifier("douyin.list.commentPane")
+                } else if layout.resident, !allowsComments {
+                    Label("联网后可查看评论", systemImage: "wifi.slash")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .frame(width: layout.paneSize.width, height: layout.paneSize.height)
+                        .offset(x: layout.paneOrigin.x, y: layout.paneOrigin.y)
+                        .accessibilityIdentifier("offline.library.commentHint")
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)

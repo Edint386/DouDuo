@@ -60,7 +60,7 @@ enum DYLiveEnterClient {
     private static var roomIDsByAnchor = DYLiveIM.DYBoundedCache<String, String>(capacity: 200)
     private static let roomIDsLock = NSLock()
     static func rememberRoom(webRid: String, anchorSec: String?) {
-        guard !webRid.isEmpty, let anchorSec, !anchorSec.isEmpty else { return }
+        guard !webRid.isEmpty, webRid != "0", let anchorSec, !anchorSec.isEmpty else { return }
         roomIDsLock.lock()
         defer { roomIDsLock.unlock() }
         if roomIDsByAnchor.value(for: anchorSec) != webRid {
@@ -91,64 +91,45 @@ enum DYLiveEnterClient {
         await enter(webRid: webRid, roomID: nil)
     }
 
-    /// 只知道数字房间 id 时用（进房接口的 web_rid 与它不同，实测直接把 room_id 当 web_rid 会回空包）。
-    /// 这里两种参数都带上，接口认哪个就用哪个；回包里会带 owner.web_rid，拿到后弹幕页才能连上。
-    static func streams(roomID: String) async -> DYLiveEnterStreams? {
-        await enter(webRid: nil, roomID: roomID)
+    /// 游客补流必须留在独立的匿名会话，失败时也不回退到登录网页。
+    static func guestRoom(webRid: String) async -> DYLiveRoom? {
+        guard let streams = await streams(webRid: webRid) else { return nil }
+        return make(streams, webRid: webRid, author: nil)
     }
 
-    /// 主页这类入口只有一串编号。它常常不是弹幕页要的网页编号，直接用会让视频切过去、
-    /// 弹幕却留在上一个房间。所以这里分三步：
-    ///   1. 这串编号本身能换到直播间 → 看它是不是网页编号
-    ///   2. 换到的房间知道主播是谁，而主播的网页编号之前记过 → 用记下的
-    ///   3. 都没有 → 交给调用方用登录态去查（DYNative.anchorRoomID）
-    static func room(fromAnyID id: String, fallbackName: String = "", fallbackAvatar: String? = nil) async -> DYLiveRoom? {
-        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != "0" else { return nil }
-        if let s = await streams(webRid: trimmed) {
-            return make(s, fallbackID: trimmed, name: fallbackName, avatar: fallbackAvatar, usedAsWebRid: true)
+    /// 主页可能只给开播场次号。网页号另行解析，绝不把场次号拼入聊天地址。
+    static func room(for user: DYUser) async -> DYLiveRoom? {
+        let web = user.liveWebRID.flatMap { $0.isEmpty || $0 == "0" ? nil : $0 }
+        let session = user.liveRoomID.flatMap { $0.isEmpty || $0 == "0" ? nil : $0 }
+        var result: DYLiveEnterStreams?
+        if let web { result = await streams(webRid: web) }
+        let confirmedWeb = result == nil ? nil : web
+        if result == nil, !Task.isCancelled, let session {
+            result = await enter(webRid: nil, roomID: session)
         }
-        if isEnded(webRid: trimmed) { return nil }
-        if let s = await streams(roomID: trimmed) {
-            return make(s, fallbackID: trimmed, name: fallbackName, avatar: fallbackAvatar, usedAsWebRid: false)
+        guard let streams = result, !Task.isCancelled else { return nil }
+        if let sec = streams.ownerSec, !user.secUid.isEmpty, sec != user.secUid { return nil }
+
+        let anchor = streams.ownerSec ?? user.secUid
+        let cached = knownRoomID(anchorSec: anchor)
+        var rid = streams.webRid ?? confirmedWeb ?? (cached == web ? nil : cached)
+        if rid == nil, DYNative.enabled, !DYLiveAccountMode.isGuest, !Task.isCancelled,
+           case .success(let queried) = await DYNative.anchorRoomID(secUID: anchor) {
+            if queried != web { rid = queried }
         }
-        return nil
+        guard !Task.isCancelled else { return nil }
+        return make(streams, webRid: rid ?? "", author: user)
     }
 
-    /// 查到了网页编号之后，把它装到已经解析好的房间上（DYLiveRoom 的 webRid 是只读的，所以重建一个）
-    static func roomBySettingRoomID(_ webRid: String, on room: DYLiveRoom) -> DYLiveRoom {
-        let fixed = DYLiveRoom(id: room.id, webRid: webRid, title: room.title, owner: room.owner,
-                               avatar: room.avatar, cover: room.cover, viewers: room.viewers,
-                               hls: room.hls, flv: room.flv, portrait: room.portrait, def: room.def,
-                               ownerSec: room.ownerSec, ownerUID: room.ownerUID, ownerFollow: room.ownerFollow)
-        rememberRoom(webRid: webRid, anchorSec: fixed.ownerSec)
-        return fixed
-    }
-
-    private static func make(_ s: DYLiveEnterStreams, fallbackID: String,
-                             name: String, avatar: String?, usedAsWebRid: Bool) -> DYLiveRoom {
-        // 网页编号的来源，按可靠程度排：
-        //   ① 传进来的这串本来就是网页编号（列表、搜索都是这样）
-        //   ② 进房回包里带的
-        //   ③ 这个主播之前从列表进来时记下的
-        let fromCache = knownRoomID(anchorSec: s.ownerSec)
-        let webRid = usedAsWebRid ? fallbackID : (s.webRid ?? fromCache ?? "")
-        let room = DYLiveRoom(id: s.id.isEmpty ? fallbackID : s.id,
-                              webRid: webRid,
-                              title: "",
-                              owner: s.ownerName ?? name,
-                              avatar: s.ownerAvatar ?? avatar,
-                              cover: nil,
-                              viewers: s.viewers ?? "",
-                              hls: s.hls,
-                              flv: s.flv,
-                              portrait: s.portrait ?? true,
-                              def: s.def,
-                              ownerSec: s.ownerSec,
-                              ownerUID: s.ownerUID,
+    private static func make(_ s: DYLiveEnterStreams, webRid: String, author: DYUser?) -> DYLiveRoom {
+        let room = DYLiveRoom(id: s.id, webRid: webRid, title: "",
+                              owner: s.ownerName ?? author?.name ?? "",
+                              avatar: s.ownerAvatar ?? author?.avatar, cover: nil,
+                              viewers: s.viewers ?? "", hls: s.hls, flv: s.flv,
+                              portrait: s.portrait ?? true, def: s.def,
+                              ownerSec: s.ownerSec ?? author?.secUid, ownerUID: s.ownerUID,
                               ownerFollow: nil)
-        // 网页编号一旦确定就记下来，下次从主页进同一个主播可以直接用
-        if !webRid.isEmpty { rememberRoom(webRid: webRid, anchorSec: room.ownerSec) }
+        rememberRoom(webRid: webRid, anchorSec: room.ownerSec)
         return room
     }
 
@@ -212,65 +193,89 @@ enum DDLogWriter {
     static let queue = DispatchQueue(label: "douduo.log", qos: .utility)
     /// 带月-日：问题反馈附带日志时能和提交时间对上（以前只有时分秒，跨天分不清）
     nonisolated(unsafe) static let formatter: DateFormatter = { let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm:ss"; return f }()
+    private static var documents: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+    private static var currentURL: URL { documents.appendingPathComponent("ddlog.txt") }
+    private static var archiveURL: URL { documents.appendingPathComponent("live-log-archive/ddlog-history.txt") }
+    private static let maxBytes = 1_200_000
+    private static let archiveLimit = 64 * 1024 * 1024
+
+    // 只在 queue 上访问。主日志用于反馈，历史归档只保留在本机。
     nonisolated(unsafe) private static var handle: FileHandle?
-    /// 储存空间页「清理缓存」：删掉诊断日志 ddlog.txt，下次写日志时重建
+    nonisolated(unsafe) private static var written = 0
+    nonisolated(unsafe) private static var rotateAt = maxBytes
+
     static func clear() async -> Bool {
         await withCheckedContinuation { continuation in
             queue.async {
                 try? handle?.close()
                 handle = nil
-                let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("ddlog.txt")
-                continuation.resume(returning: DYStorageFiles.removeIfPresent(url))
+                written = 0
+                rotateAt = maxBytes
+                let active = DYStorageFiles.removeIfPresent(currentURL)
+                let history = DYStorageFiles.removeIfPresent(archiveURL)
+                continuation.resume(returning: active && history)
             }
         }
     }
 
-    /// 写满就切一半，保留最近内容。之前不设上限，一天能涨到 20MB 以上，
-    /// devicectl 回读会超时截断，反而拿不到要查的那几行。
-    private static let maxBytes = 1_200_000
-    private static var archiveURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("live-log-archive/ddlog-history.txt")
-    }
-
-    nonisolated(unsafe) private static var written = 0
-
     static func append(_ line: String) {
-        if handle == nil, let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-            let url = dir.appendingPathComponent("ddlog.txt")
-            if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
-            handle = try? FileHandle(forWritingTo: url)
-            handle?.seekToEndOfFile()
-            written = Int(handle?.offsetInFile ?? 0)
+        do {
+            if handle == nil {
+                if !FileManager.default.fileExists(atPath: currentURL.path) {
+                    try Data().write(to: currentURL, options: .withoutOverwriting)
+                }
+                let file = try FileHandle(forWritingTo: currentURL)
+                written = Int(try file.seekToEnd())
+                handle = file
+            }
+            guard let handle else { return }
+            let data = Data(line.utf8)
+            try handle.write(contentsOf: data)
+            written += data.count
+            guard written > rotateAt else { return }
+            // 归档不可写时保留主文件，避免后续每条消息都重读大文件。
+            rotateAt = written + maxBytes / 2
+            try rotate()
+            rotateAt = maxBytes
+        } catch {
+            try? handle?.close()
+            handle = nil
         }
-        guard let handle else { return }
-        let data = Data(line.utf8)
-        written += data.count
-        if written > maxBytes { rotate(keeping: handle) }
-        try? handle.write(contentsOf: data)
     }
 
-    /// 只留后半段；被切掉的前半段先追加到手机内归档，后续开发还能翻完整历史。
-    private static func rotate(keeping handle: FileHandle) {
-        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let url = dir.appendingPathComponent("ddlog.txt")
-        guard let all = try? Data(contentsOf: url), all.count > maxBytes / 2 else { return }
-        let head = all.prefix(maxBytes / 2)
-        let tail = all.suffix(maxBytes / 2)
-        let archiveDirectory = archiveURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: archiveDirectory, withIntermediateDirectories: true)
+    /// 文件已按行写入。只用一个切分点，避免重复、丢失以及从 UTF-8 字符中间截断。
+    private static func retainedStart(_ data: Data, limit: Int) -> Int {
+        guard data.count > limit else { return data.startIndex }
+        let before = data.endIndex - limit - 1
+        return data[before...].firstIndex(of: 0x0a).map { $0 + 1 } ?? data.endIndex
+    }
+
+    private static func rotate() throws {
+        let data = try Data(contentsOf: currentURL)
+        let split = retainedStart(data, limit: maxBytes / 2)
+        let head = data[..<split]
+        try FileManager.default.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: archiveURL.path) {
-            FileManager.default.createFile(atPath: archiveURL.path, contents: nil)
+            try Data().write(to: archiveURL, options: .withoutOverwriting)
         }
-        if let archive = try? FileHandle(forWritingTo: archiveURL) {
-            _ = archive.seekToEndOfFile()
-            try? archive.write(contentsOf: head)
-            try? archive.close()
+        let history = try FileHandle(forUpdating: archiveURL)
+        defer { try? history.close() }
+        let size = try history.seekToEnd()
+        if size + UInt64(head.count) > UInt64(archiveLimit) {
+            // 达到上限时一次腾出四分之一，按整行保留最近的记录。
+            let keep = archiveLimit * 3 / 4
+            let oldBytes = min(Int(size), max(0, keep + 1 - head.count))
+            try history.seek(toOffset: size - UInt64(oldBytes))
+            var recent = try history.readToEnd() ?? Data()
+            recent.append(head)
+            try recent[retainedStart(recent, limit: keep)...].write(to: archiveURL, options: .atomic)
+        } else {
+            try history.write(contentsOf: head)
         }
-        try? handle.truncate(atOffset: 0)
-        try? handle.write(contentsOf: tail)
-        _ = handle.seekToEndOfFile()
-        written = tail.count
+        // 只有归档成功后才原子替换主日志。旧句柄指向旧文件，下次写入时重新打开。
+        try data[split...].write(to: currentURL, options: .atomic)
+        try? handle?.close()
+        handle = nil
     }
 }
 
@@ -508,6 +513,7 @@ final class DYLiveModel: ObservableObject {
             guard requestGeneration == generation, zone == requestedZone else { return }
             if reset { rooms = [] }
             var seen = Set(rooms.map(\.id))
+            for room in r { DYLiveEnterClient.rememberRoom(webRid: room.webRid, anchorSec: room.ownerSec) }
             rooms.append(contentsOf: r.filter { seen.insert($0.id).inserted })
             if !rooms.contains(where: { $0.id == currentID }) { noteVisibleRoom(rooms.first?.id) }
             fetchedAt = Date()
@@ -1456,6 +1462,7 @@ final class DYLiveModel: ObservableObject {
         followLiveKind = result.kind
         switch result.kind {
         case .rooms:
+            for room in result.items { DYLiveEnterClient.rememberRoom(webRid: room.webRid, anchorSec: room.ownerSec) }
             followLive = result.items
         case .nobodyLive, .filtered:
             followLive = []
@@ -1814,6 +1821,7 @@ struct DYLiveFeed: View {
     @State private var selectedCategory = "featured"
     @State private var categoryHint: String?
     @State private var followPick = DYFollowSelection()
+    @State private var followEntryError: String?
     @State private var scrollID: String?
     @State private var userScrolling = false
     @State private var gestureStartID: String?
@@ -1985,7 +1993,7 @@ struct DYLiveFeed: View {
         // 分页与 drawable 共用整屏视口。键盘安全区不能把这一屏缩短，否则上一间封面会从顶上露出来。
         .ignoresSafeArea(.container, edges: .bottom)
         .ignoresSafeArea(.keyboard)
-        .background(DYLiveChatHost(chat: chat).frame(width: 1, height: 1).allowsHitTesting(false))
+        .background(DYLiveChatHost(chat: chat).id(chat.webGeneration).frame(width: 1, height: 1).allowsHitTesting(false))
         .onAppear {
             guard active else { return }
             model.activate()
@@ -2057,6 +2065,11 @@ struct DYLiveFeed: View {
         // 结果是连续重开、评论永远加载不出来。
         .onChange(of: liveGuest) { _, guest in
             guard chat.setGuest(guest) else { return }
+            cancelFollowPick()
+            queuedSend = nil
+            sendError = nil
+            inputFocused = false
+            emojiOpen = false
             guard let rid = chatTarget else { return }
             // setGuest 已经换掉整个 WebView，close 的只是旧实例；open 会生成新的代际令牌，
             // 旧实例之后的回调会被 generation 拦截，不需要靠固定 200ms 赌关闭完成。
@@ -2160,6 +2173,9 @@ struct DYLiveFeed: View {
                 })
             }
         }
+        .alert("暂时无法进入直播间", isPresented: Binding(
+            get: { followEntryError != nil }, set: { if !$0 { followEntryError = nil } }
+        )) { Button("知道了", role: .cancel) {} } message: { Text(followEntryError ?? "") }
         .sheet(isPresented: $showFollowLive) {
             DYFollowLiveSheet(bridge: bridge) { room in
                 showFollowLive = false
@@ -2425,6 +2441,9 @@ struct DYLiveFeed: View {
 
     /// 列表里的关注直播只有展示信息。点某一间，或滑到分类里的一间时，才补这一间的播放地址。
     private func resolveListedFollow(_ room: DYLiveRoom, enter: Bool) {
+        func failed(_ message: String) {
+            if enter { followEntryError = message } else { model.playbackError = message }
+        }
         var pick = followPick
         let ticket = pick.begin(roomID: room.id, webRid: room.webRid, hasStream: !room.liveStreams.isEmpty)
         followPick = pick
@@ -2433,7 +2452,7 @@ struct DYLiveFeed: View {
             return
         }
         guard !room.webRid.isEmpty else {
-            if !enter { model.playbackError = DYFollowSelectionFailure.unavailable.message }
+            failed(DYFollowSelectionFailure.unavailable.message)
             return
         }
         Task {
@@ -2441,7 +2460,7 @@ struct DYLiveFeed: View {
             guard followPick.isCurrent(roomID: room.id, token: ticket), !result.stale else { return }
             if result.kind == .notLoggedIn {
                 model.followLive = []
-                if !enter { model.playbackError = "抖音未登录" }
+                failed("抖音未登录")
                 return
             }
             if result.kind == .rooms, let resolved = result.items.first, !resolved.liveStreams.isEmpty {
@@ -2449,10 +2468,8 @@ struct DYLiveFeed: View {
                 if enter { model.open(ready) } else { model.adoptFollowPlayback(ready) }
                 return
             }
-            if !enter {
-                let failure = DYFollowSelectionFailure.from(kind: result.kind, hasPlayableRoom: false) ?? .unavailable
-                model.playbackError = failure.message
-            }
+            let failure = DYFollowSelectionFailure.from(kind: result.kind, hasPlayableRoom: false) ?? .unavailable
+            failed(failure.message)
         }
     }
 
@@ -2608,6 +2625,7 @@ struct DYLiveFeed: View {
                                    bridge: bridge, onAuthor: { liveAuthor = $0 },
                                    onLike: { await chat.like() },
                                    guest: liveGuest,
+                                   innerDisplay: !hingeClosedRoot && (canManualSplit || hingeStatus == .partiallyOpen),
                                    onChatTouch: model.currentID == room.id ? { chatTouchActive = $0 } : { _ in },
                                    showsPreviewFill: classicPreviewChrome,
                                    previewFillTop: previewFillTop,
@@ -2883,6 +2901,7 @@ private struct DYLiveRoomPage: View {
     var onLike: () async -> String? = { nil }
     /// 游客模式：不加载账号，点赞 / 关注 / 发言全部关掉
     var guest = false
+    var innerDisplay = false
     var onChatTouch: (Bool) -> Void = { _ in }
     var showsPreviewFill = true
     /// 预览态铺满钮的位置：和「发现更多」同一行（在顶栏下沿之下），右边距跟外层预览头一致，不压住顶栏的「信息 / 我的」
@@ -2941,13 +2960,9 @@ private struct DYLiveRoomPage: View {
         GeometryReader { geo in
             let video = livePane(videoPane, fallback: geo.size)
             let interaction = livePane(interactionPane, fallback: geo.size)
-            // 真横屏才走飞过式弹幕。折叠机展开内屏是接近正方形的宽屏，
-            // 只看「宽 > 高」或方向锁会把它也算成横屏，左下角评论列随之被隐藏，
-            // 看起来就是「内屏不显示发言」。折叠机展开后（宽屏且接近方形）一律按非横屏处理：
-            // 内屏是多窗口模式，系统会拒绝程序化旋转（DDLIVE_ROTATE fail），
-            // 方向锁不可信，只能以实际尺寸判断。iPad 等本来就宽的机型保持原逻辑。
-            let duoWide = DYDuoMetrics.isDuoHardware && geo.size.width > geo.size.height
-            let isLandscape = !duoWide && (orientation.landscape || geo.size.width > geo.size.height)
+            // Duo 内屏维持左下聊天列。外屏横置与其他手机一样，按钮和弹幕共用实际窗口方向。
+            let windowLandscape = geo.size.width > geo.size.height
+            let isLandscape = windowLandscape && !(DYDuoMetrics.isDuoHardware && innerDisplay)
             let chromeDimmed = chromeHidden && isLandscape && model.entered && !model.clean
             let topInset = DYLiveLayoutToggle.returnTopInset(paneMinY: interaction.minY, compact: hSize == .compact,
                                                              statusHidden: model.entered,
@@ -3095,9 +3110,9 @@ private struct DYLiveRoomPage: View {
                                     Button("清屏", systemImage: "rectangle") { model.clean = true }
                                     // 和页面主体、贴边旋转按钮用同一个判断，否则折叠机内屏（接近正方形的宽屏）
                                     // 这里会显示「退出横屏」，点了却转不动
-                                    Button(isLandscape ? "退出横屏" : "横屏观看",
-                                           systemImage: isLandscape ? "rectangle.portrait" : "rectangle.landscape.rotate") {
-                                        orientation.switchFrom(isLandscape)
+                                    Button(windowLandscape ? "退出横屏" : "横屏观看",
+                                           systemImage: windowLandscape ? "rectangle.portrait" : "rectangle.landscape.rotate") {
+                                        orientation.switchFrom(windowLandscape)
                                     }
                                     .accessibilityIdentifier("live.room.landscape.menu")
                                     Toggle("横屏弹幕", systemImage: "text.bubble", isOn: $flyDanmakuOn)
@@ -3123,7 +3138,9 @@ private struct DYLiveRoomPage: View {
                                         .disabled(splitRole == .hidden)
                                         .accessibilityIdentifier("live.room.split")
                                     Button("重新连接", systemImage: "arrow.clockwise", action: model.retry)
-                                    Button("官网互动（礼物）", systemImage: "safari") { onWeb(room.webURL) }
+                                    if !guest {
+                                        Button("官网互动（礼物）", systemImage: "safari") { onWeb(room.webURL) }
+                                    }
                                     } label: { Image(systemName: "ellipsis").font(.title2).frame(width: 44, height: 44).ddMediaGlassCircle() }
                                     .accessibilityIdentifier("live.room.more")
                                 }
@@ -3218,7 +3235,7 @@ private struct DYLiveRoomPage: View {
                 // 横屏按钮跟画面走：右边缘内缩（横屏时再让开刘海侧安全区），垂直居中。
                 // 不再顶进主播栏那一排，也不跟底部输入框/关闭按钮抢宽度。
                 if isCurrent, !model.clean, !chromeDimmed {
-                    landscapeButton
+                    DYLiveLandscapeButton(tint: foreground, isLandscape: windowLandscape)
                         .position(x: video.maxX - Self.landscapeButtonInset(geo, besideRail: avoidsRail && !model.entered),
                                   y: video.midY)
                 }
@@ -3406,11 +3423,6 @@ private struct DYLiveRoomPage: View {
             }
         }
         .fixedSize()
-    }
-
-    /// 横屏观看 / 退出横屏：真旋转窗口并锁方向，实现见 DYLiveLandscape.swift
-    private var landscapeButton: some View {
-        DYLiveLandscapeButton(tint: theme.media.onMedia.color(for: scheme))
     }
 
     /// 铺满 / 还原（预览和进房都一直显示）：画面和屏幕同方向时裁剪铺满（横对横、竖对竖）；方向不同点了画面不变

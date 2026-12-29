@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 // 竖屏半折叠（桌面姿态）下半屏：评论 ⇄ 触控板。
-// - 划到视频先是评论；评论区 4 秒没人碰（没在打字）就淡成触控板，之后一直保持，换视频也不闪回评论
+// - 进入半折叠先显示触控板。评论区 4 秒没人碰（没在打字）就回到触控板，换视频不闪回评论
 // - 触控板：纯黑底 + 四角取景框，弹幕从视频挪到这里飘
 // - 单击：暂停/播放（评论从右侧按钮栏的评论键回来；再 4 秒没动又变回触控板）
 // - 上下滑：下一条 / 上一条；左右拖：快进快退（预览在上方视频里）；长按：2 倍速，按住下滑锁定、上滑取消
@@ -23,6 +23,8 @@ final class DYTouchpadLink {
         var togglePlay: () -> Void = {}
         var isPlaying: () -> Bool = { true }
     }
+    // 图集只接收暂停/播放，不能把上一条视频的快进或倍速手势转给图集。
+    weak var gallery: DYGalleryAudio?
     private(set) var player: Player?
     func attach(_ p: Player) { player = p }
     func detach(_ owner: UUID) { if player?.owner == owner { player = nil } }
@@ -136,7 +138,7 @@ struct DYTouchpadPane: View {
                     if axis == nil {
                         axis = abs(v.translation.width) > abs(v.translation.height) ? .horizontal : .vertical
                     }
-                    guard axis == .horizontal else { return }
+                    guard axis == .horizontal, link.player != nil else { return }
                     if !seeking { seeking = true; link.player?.seekBegan(); UIImpactFeedbackGenerator(style: .light).impactOccurred() }
                     link.player?.seekChanged(v.translation.width, max(size.width, 1))
                 }
@@ -167,7 +169,7 @@ struct DYTouchpadPane: View {
                 })
             .onChange(of: holding) { _, on in
                 if on {
-                    guard !seeking else { return }
+                    guard !seeking, link.player != nil else { return }
                     boostOn = true; lockDone = false
                     link.player?.boost(true)
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()

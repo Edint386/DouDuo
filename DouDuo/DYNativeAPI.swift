@@ -495,13 +495,9 @@ extension DYNative {
         }
     }
 
-    /// 查某个主播直播间的网页编号（弹幕页用的那串）。只在从用户主页进直播间、
-    /// 而且这个主播之前没在直播列表里出现过时才调用，一次进入最多查一次。
-    ///
-    /// 这是只读查询，性质和打开主播主页相同：不会把当前账号算作进入直播间，
-    /// 不会出现在在线人数里。接口需要登录；遇到验证或登录失效就停，不重试。
+    /// 仅非游客模式、进房回包和主播缓存都没有网页号时，才查询已登录的主播资料。
     static func anchorRoomID(secUID: String) async -> Result<String, AnchorRoomFailure> {
-        guard !secUID.isEmpty else { return .failure(.notFound) }
+        guard !secUID.isEmpty, !DYLiveAccountMode.isGuest else { return .failure(.notFound) }
         let ck = await DYNativeCookies.load()
         guard !(ck.map["sessionid"] ?? "").isEmpty else { return .failure(.needLogin) }
         // 官方直播网页用来查主播资料的两个接口；先试资料接口，再试另一个
@@ -510,6 +506,7 @@ extension DYNative {
             ("/webcast/user/", "sec_user_id"),
         ]
         for (path, key) in attempts {
+            guard !Task.isCancelled, !DYLiveAccountMode.isGuest else { return .failure(.notFound) }
             do {
                 let r = try await get(path, [(key, secUID)], referer: "https://live.douyin.com/",
                                       needsLogin: true, base: "https://live.douyin.com")
@@ -520,7 +517,7 @@ extension DYNative {
                     DYLiveModel.log("DDANCHORROOM path=\(path) code=\(code) stop=1")
                     return .failure(code == 20003 ? .needLogin : .notFound)
                 }
-                if let id = Self.roomID(in: obj) {
+                if let id = DYLiveEnterStreams.webRoomID(in: obj) {
                     DYLiveModel.log("DDANCHORROOM path=\(path) ok=1 webRid=\(id)")
                     return .success(id)
                 }
@@ -534,25 +531,6 @@ extension DYNative {
     }
 
     enum AnchorRoomFailure: Error { case needLogin, notFound }
-
-    /// 从回包里找直播间网页编号：优先 data.room.room_id_str / web_rid，其次是它们的字符串形式
-    private static func roomID(in obj: [String: Any]) -> String? {
-        func dig(_ v: Any?, _ depth: Int) -> String? {
-            if depth > 5 { return nil }
-            if let d = v as? [String: Any] {
-                for k in ["web_rid", "room_id_str", "webRid", "roomIdStr"] {
-                    if let s = d[k] as? String, !s.isEmpty, s != "0" { return s }
-                    if let n = d[k] as? NSNumber, n.intValue != 0 { return n.stringValue }
-                }
-                // 只往直播间对象里找，避免误取别的 id
-                for k in ["room", "roomInfo", "room_info", "liveRoom", "live_room", "data"] {
-                    if let hit = dig(d[k], depth + 1) { return hit }
-                }
-            }
-            return nil
-        }
-        return dig(obj["data"], 0)
-    }
 
     /// 直播间点赞：官网 POST /webcast/room/like/，参数 room_id + count（官网双击一次 count=1，连点会合并成更大的数）。
     /// 和直播发言一样自己签 a_bogus、带登录 cookie。官网这个接口 query 传参、body 为空，所以沿用 get 的签名方式，

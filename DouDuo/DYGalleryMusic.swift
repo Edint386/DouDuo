@@ -145,6 +145,7 @@ struct DYImageGallery: View {
 
     @Environment(\.ddCoverLevel) private var coverLevel
     @StateObject private var audio = DYGalleryAudio()
+    @Environment(\.dyTouchpadEngaged) private var touchpadEngaged
     @State private var playbackID = UUID()
     @State private var prefetchTask: Task<Void, Never>?
     @State private var page = 0
@@ -234,7 +235,13 @@ struct DYImageGallery: View {
             syncAudio(url: musicURL, active: isActive, muted: muted)
             prefetch()
         }
+        .onChange(of: isActive && touchpadEngaged, initial: true) { _, active in
+            let link = DYTouchpadLink.shared
+            if active { link.gallery = audio }
+            else if link.gallery === audio { link.gallery = nil }
+        }
         .onDisappear {
+            if DYTouchpadLink.shared.gallery === audio { DYTouchpadLink.shared.gallery = nil }
             prefetchTask?.cancel()
             DDPlayback.shared.unregister(playbackID)
             audio.teardown()

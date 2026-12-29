@@ -36,6 +36,18 @@ class LiveCleanupTests(unittest.TestCase):
         self.assertIn("chat.open(rid)", ROOM)
         self.assertIn("generation 拦截", ROOM)
 
+    def test_guest_does_not_join_authenticated_room_requests(self):
+        api = (ROOT / "DouDuo/DouyinFeedView.swift").read_text(encoding="utf-8")
+        resolve = api.split("func resolveFollowRoom(", 1)[1].split("private var followLiveTask", 1)[0]
+        self.assertIn("if DYLiveAccountMode.isGuest", resolve)
+        self.assertLess(resolve.index("DYLiveEnterClient.guestRoom"), resolve.index("followSessionCache.beginRoom"))
+        self.assertIn("c.httpCookieStorage = nil", ROOM)
+        self.assertIn('if !guest {\n                                        Button("官网互动（礼物）"', ROOM)
+        self.assertIn(".id(chat.webGeneration)", ROOM)
+        self.assertIn("message.webView === web", CHAT)
+        self.assertIn(".allowsHitTesting(canScroll)", CHAT)
+        self.assertIn("geometry.overflows", CHAT)
+
     def test_comments_match_final_design(self):
         self.assertNotIn("scaledToFit 自己按图片真实比例收", CHAT, "误导性的旧方案注释不能回潮")
         self.assertIn("DYLiveBadgeImages` 的离屏预渲染结果", CHAT)

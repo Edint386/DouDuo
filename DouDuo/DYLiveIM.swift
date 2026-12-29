@@ -266,7 +266,7 @@ enum DYLiveIM {
     }
 
     static func rememberClub(name: String, anchor: String) {
-        guard !anchor.isEmpty, let name = clubName(fromJoinText: name) else { return }
+        guard !anchor.isEmpty, anchor != "0", let name = clubName(fromJoinText: name) else { return }
         clubNamesLock.lock()
         defer { clubNamesLock.unlock() }
         if clubNames.value(for: anchor) != name { storeClub(name, for: anchor) }
@@ -297,7 +297,8 @@ enum DYLiveIM {
         var club = ""
         if let data = user.sub(24)?.sub(1) {
             club = data.string(1)
-            if club.isEmpty { club = lookupClub(String(data.int(6))) ?? "" }
+            let anchor = data.int(6)
+            if club.isEmpty, anchor != 0 { club = lookupClub(String(anchor)) ?? "" }
         }
         let clubName = cleanClubName(club)
         var out: [DYLiveBadge] = []
@@ -537,6 +538,11 @@ enum DYLiveIMTests {
         check(DYLiveIM.clubName(fromJoinText: "恭喜 yong 加入粉丝团") == nil, "没有名称的文案不乱取")
         DYLiveIM.rememberClub(name: "恭喜 yong 成为第165435名南一枪成员", anchor: String(anchor))
         check(DYLiveIM.badges(both).map(\.clubName) == ["", ""], "普通粉丝团徽章不带名称，荣誉等级牌不带")
+        let missingID = f(24, f(1, f(2, UInt64(3))))
+        let join = f(3, "恭喜甲成为第1名甲房团成员") + f(4, f(3, "甲") + missingID)
+        _ = DYLiveIM.event(method: "WebcastFansclubMessage", msgID: 100, DYLivePB.decode(join)!)
+        let otherRoom = DYLivePB.decode(f(3, "乙") + f(61, starGuardBadge) + missingID)
+        check(DYLiveIM.badges(otherRoom).first?.clubName == "", "缺失主播 ID 时不能沿用别的房间的团名")
         let starGuard = DYLivePB.decode(f(3, "乙")
             + f(61, strip) + f(61, starGuardBadge) + f(61, grade)
             + f(24, f(1, fanData)))

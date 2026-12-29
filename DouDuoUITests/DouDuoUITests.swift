@@ -2275,7 +2275,14 @@ final class DouDuoUITests: XCTestCase {
         continueAfterFailure = false
         for mode in ["duoClassic", "rail", "classic", "minimal"] {
             let app = launchOnlineRegression(mode: mode)
-            XCTAssertTrue(app.scrollViews["douyin.comments.list"].firstMatch.waitForExistence(timeout: 15), "\(mode) 实际半折自动显示评论")
+            let pad = app.descendants(matching: .any).matching(identifier: "douyin.touchpad").firstMatch
+            let tabletop = pad.waitForExistence(timeout: 3)
+            if tabletop {
+                let button = app.buttons.matching(identifier: "douyin.comments").firstMatch
+                XCTAssertTrue(button.waitForExistence(timeout: 5) && button.isHittable, "\(mode) 下屏需要可点的评论入口")
+                button.tap()
+            }
+            XCTAssertTrue(app.scrollViews["douyin.comments.list"].firstMatch.waitForExistence(timeout: 15), "\(mode) 折叠评论列表")
             pauseRegressionVideo(app)
             attach(app, "physical-half-fold-comments-" + mode)
             for id in ["douyin.like", "douyin.share", "douyin.cleanScreen", "首页"] {
@@ -2294,7 +2301,14 @@ final class DouDuoUITests: XCTestCase {
                 XCTAssertLessThan(title.frame.minX - panel.frame.minX, 40, "横向状态栏应与左侧评论标题同排")
                 XCTAssertGreaterThan(composer.frame.midX, screen.maxX - 64, "评论操作应使用原系统竖栏占用的空间")
             }
-            XCTAssertFalse(app.buttons["douyin.comments.close"].exists, "\(mode) 半折时评论继续常驻")
+            let close = app.buttons["douyin.comments.close"].firstMatch
+            if tabletop {
+                XCTAssertTrue(close.isHittable)
+                close.tap()
+                XCTAssertTrue(pad.waitForExistence(timeout: 3))
+            } else {
+                XCTAssertFalse(close.exists, "\(mode) 书本式评论常驻")
+            }
             app.terminate()
         }
     }
@@ -3601,7 +3615,7 @@ final class DouDuoUITests: XCTestCase {
             XCTAssertFalse(app.buttons[id].firstMatch.exists, "内屏评论打开时完全移除视频互动栏：" + id)
         }
 // 上游 21a57a3 已删除评论区相关搜索视图（若上游后续恢复其测试，以恢复版为准）
-        
+
         XCTAssertEqual(panel.frame.maxX, app.windows.firstMatch.frame.maxX, accuracy: 1, "评论背景延伸到状态栏所在的屏幕右缘")
         XCTAssertLessThanOrEqual(panel.frame.minY, 4)
         XCTAssertGreaterThan(panel.frame.height, app.windows.firstMatch.frame.height * 0.9)
@@ -5042,7 +5056,7 @@ final class DouDuoUITests: XCTestCase {
         }
     }
 
-    /// 直播间游客模式：设置页开关 → 进房后输入框换成「仅观看」，点赞/关注/礼物都不出现，也不发请求。
+    /// 访客的底栏和更多菜单均不显示需登录的互动入口。请求分流另由离线替身验证。
     func testLiveGuestModeHidesAccountActions() throws {
         let app = XCUIApplication()
         app.launchEnvironment["DOUDUO_CHROME_MODE"] = "duoClassic"
@@ -5057,6 +5071,9 @@ final class DouDuoUITests: XCTestCase {
         XCTAssertFalse(app.buttons["live.chat.send"].exists, "游客模式不能出现发送按钮")
         XCTAssertFalse(app.buttons["live.room.follow"].exists, "游客模式不能出现关注")
         XCTAssertFalse(app.buttons["live.room.gift"].exists, "游客模式不能出现礼物")
+        app.buttons["live.room.more"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["live.room.landscape.menu"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["官网互动（礼物）"].exists, "游客不能通过更多菜单进入登录网页")
         attach(app, "live-guest-mode")
         print("DDGUEST_UI watch-only=true input=false send=false follow=false gift=false")
         fflush(stdout)

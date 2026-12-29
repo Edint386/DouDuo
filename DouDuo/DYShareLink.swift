@@ -138,6 +138,7 @@ struct DYSharedLinkOpener: ViewModifier {
     @ObservedObject private var watcher = DYClipboardLinkWatcher.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appTheme) private var theme
+    @Environment(\.dyOpenLiveRoom) private var openLiveRoom
 
     func body(content: Content) -> some View {
         content
@@ -168,7 +169,11 @@ struct DYSharedLinkOpener: ViewModifier {
                 DYAuthorScreen(bridge: bridge, author: author, onWeb: { url in
                     close()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                        present { _ in DouyinWebScreen(start: url) }
+                        let visit = DYFeedWebPresentation.Visit(url)
+                        present { _ in
+                            DouyinWebScreen(start: url)
+                                .onDisappear { Task { await visit.finish(bridge: bridge) } }
+                        }
                     }
                 }, onClose: close)
             }
@@ -208,6 +213,7 @@ struct DYSharedLinkOpener: ViewModifier {
         // 只带主题，合页状态由 DYHingeStateRoot 自己算；不整份复制环境（会把推荐页的 dismiss 带进来，返回键失效）
         let view = make { host?.dismiss(animated: true) }
             .environment(\.appTheme, theme)
+            .environment(\.dyOpenLiveRoom, openLiveRoom)
             .modifier(DYHingeStateRoot())
         let controller = UIHostingController(rootView: AnyView(view))
         controller.modalPresentationStyle = .fullScreen

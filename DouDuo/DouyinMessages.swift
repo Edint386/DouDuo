@@ -719,6 +719,7 @@ struct DYMessagesScreen: View {
     var mineContent: AnyView? = nil
     /// 打开时先显示哪一页：点「我的」进来就是「我的」，点「信息」进来就是信息
     var startsOnMine = false
+    var onMineSelection: ((Bool) -> Void)? = nil
     /// 概念简洁：右下角换成首页那根导航胶囊（推荐 / 直播 / 信息 / 我的 / 更多），参数 = 当前是否在「我的」、切信息/我的
     var conceptNav: ((Bool, Int, @escaping (Bool) -> Void) -> AnyView)? = nil
     /// 用户在页内切过就以它为准；没切过时按 startsOnMine 决定。不用 onAppear 再改：
@@ -726,7 +727,7 @@ struct DYMessagesScreen: View {
     @State private var mineChoice: Bool?
     private var showingMine: Bool {
         get { mineChoice ?? (startsOnMine && mineContent != nil) }
-        nonmutating set { mineChoice = newValue }
+        nonmutating set { mineChoice = newValue; onMineSelection?(newValue) }
     }
     /// 「我的」第一次切过去后就常驻（隐藏而不销毁），之后信息 ⇄ 我的来回切不再重建、不重拉资料和作品
     @State private var mineMounted = false

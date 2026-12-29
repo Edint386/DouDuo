@@ -343,6 +343,15 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         if let sec = author.secUid, !sec.isEmpty { authorFollowStates[sec] = followed }
         if let uid = author.uid, !uid.isEmpty { authorFollowStates[uid] = followed }
     }
+
+    /// 只刷新离开网页时的那个作者，避免迟到的读请求覆盖用户刚刚的关注操作。
+    func refreshFollowAfterWeb(sec: String) async {
+        let session = followSession
+        let previous = authorFollowStates[sec]
+        guard let state = try? await followState(sec: sec), !Task.isCancelled,
+              session == followSession, authorFollowStates[sec] == previous else { return }
+        rememberFollow(.init(name: "", avatar: nil, secUid: sec, uid: state.uid), followed: state.followed)
+    }
     let web: WKWebView
     private final class ReadyWait {
         let resume: () -> Void
@@ -1080,6 +1089,14 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
 
     /// 只解析当前这一间。已有可播地址时不再请求。同一个 webRid、同一代际的进行中请求会合并。
     func resolveFollowRoom(webRid: String) async -> DYFollowLiveResult {
+        // 两个关注入口统一在合并请求之前分流，游客不能加入携带账号的进行中请求。
+        if DYLiveAccountMode.isGuest {
+            let room = await DYLiveEnterClient.guestRoom(webRid: webRid)
+            let playable: [DYLiveRoom] = room.map { $0.liveStreams.isEmpty ? [] : [$0] } ?? []
+            return DYFollowLiveResult(kind: playable.isEmpty ? .requestFailed : .rooms, items: playable,
+                                      status: playable.isEmpty ? -1 : 200, stats: nil,
+                                      stale: !DYLiveAccountMode.isGuest)
+        }
         let generation = followSessionCache.generation
         let epoch = followSessionCache.listEpoch
         let result: DYFollowLiveResult
@@ -1095,6 +1112,9 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
                 followRoomTask = nil
                 followSessionCache.finishRoom(webRid: webRid, generation: generation)
             }
+        }
+        if DYLiveAccountMode.isGuest {
+            return DYFollowLiveResult(kind: .requestFailed, items: [], status: -1, stats: nil, stale: true)
         }
         if result.kind == .notLoggedIn {
             followSessionCache.noteNotLoggedIn(generation: generation, epoch: epoch)
@@ -2149,7 +2169,6 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     }
     @State private var handoffID: String?
 
-    @State private var followCommentItem: DYAweme?
     // 评论排布与经典同一份（DYCommentStage）；系统铰链状态同一来源（DYHingeStateRoot）
     @Environment(\.dyStacksLandscapeComments) private var stacksLandscapeComments
     @Environment(\.dyDuoLandscapeWindow) private var duoLandscapeWindow
@@ -2177,8 +2196,6 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     @State private var commentRailSettle = false
     @State private var commentRailSettleToken = UUID()
     @State private var web: DYWebTarget?
-    /// 打开网页那一刻的登录态指纹；关闭时对比，没变就不刷推荐
-    @State private var webLoginSnapshot: String?
     /// App 内登录页（关注页「登录」等入口）
     @State private var showAppLogin = false
     @State private var showSettings = false
@@ -2190,8 +2207,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         return .recommend
     }()
     @StateObject private var live = DYLiveModel()
-    /// 从推荐流点进的直播间：退出直播间就回推荐原位（不留在直播频道）
-    @State private var liveFromFeed = false
+    /// 头像、搜索或推荐卡片进房时记录来源，普通直播预览进房仍退回预览。
+    @State private var liveOrigin: DYLiveOrigin?
     @State var searchSession: DYSearchSession?
     @State private var searchIsSplit = false
     private var showSearch: Bool { searchSession != nil }
@@ -2398,6 +2415,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     private func reloadAfterLogin() {
         DYLikeSyncCenter.shared.reset(reason: "reloadAfterLogin")
         live.reset()
+        followList.resetModel(); followCurrentID = nil
         reloadRecommendationsAfterLogin()
         if tab == .live { Task { await live.load(bridge, reset: true) } }
     }
@@ -2408,10 +2426,6 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         .dyGestureGuide(eligible: twoFingerEnabled && authorTarget == nil, channels: DYTab.allCases.map(\.title))
         .modifier(DYSearchPresentation(bridge: bridge, session: $searchSession, isSplit: $searchIsSplit,
                                       onOpen: { showComments = false }))
-        .environment(\.dyOpenLiveRoom, { room in
-            DYSearchSession.transition { searchSession = nil }
-            enterFeedLive(room)
-        })
         .onChange(of: showComments) { _, shown in
             if shown {
                 searchSession = nil
@@ -2433,29 +2447,8 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                              offlineInteractionBridge: bridge)
                 .onAppear { DDPlayback.shared.beginSettingsCover(settingsCoverID) }
         }
-        .fullScreenCover(item: $web, onDismiss: {
-            // 人还在直播间里（点礼物去官网）时只关网页：重置直播会把人甩出直播间
-            if tab == .live, live.entered { return }
-            // 只是逛了一圈（比如看作者主页网页版）、登录态没变：保持原推荐，别把人看到一半的视频刷掉。
-            // 登录 / 过验证 / 换账号（指纹变了）才重开签名页刷推荐。
-            Task { @MainActor in
-                let unchanged = await DouyinBridge.loginFingerprint() == webLoginSnapshot
-                // 指纹没变但推荐本来就是空的/坏的（被验证墙挡住才去开的网页）：照样重刷救人
-                let brokenFeed = !feed.offlinePlayback && feed.items.isEmpty
-                if unchanged && !brokenFeed {
-                    DYLiveModel.log("DDWEBDISMISS login 没变，推荐不刷")
-                } else {
-                    DYLiveModel.log("DDWEBDISMISS login\(unchanged ? "没变但推荐为空" : "变了")，重读登录态刷推荐")
-                    reloadAfterLogin()
-                }
-                webLoginSnapshot = nil
-            }
-        }) { t in
-            DouyinWebScreen(start: t.url)
-        }
-        .onChange(of: web != nil) { _, open in
-            if open { Task { @MainActor in webLoginSnapshot = await DouyinBridge.loginFingerprint() } }
-        }
+        .modifier(DYFeedWebPresentation(web: $web, bridge: bridge, feed: feed,
+                                        inRoom: tab == .live && live.entered, reload: reloadAfterLogin))
         .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
         .modifier(DYSessionLostAlert { showAppLogin = true })
         // 不在 onDismiss 里复位 messagesStartOnMine：关掉信息页马上点「我的」时，上一次的 onDismiss 晚于新的打开才到，
@@ -2467,7 +2460,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                                  onLogin: { reloadAfterLogin() },
                                  onAuthor: { a in showMessages = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { authorTarget = a.author } },
                                  embedded: true)),
-                             startsOnMine: messagesStartOnMine,
+                             startsOnMine: messagesStartOnMine, onMineSelection: { messagesStartOnMine = $0 },
                              conceptNav: chromeMode.isConceptRail ? { mine, unread, setMine in AnyView(messagesNavDock(mine: mine, unread: unread, setMine: setMine)) } : nil,
                              onWeb: { u in
                 showMessages = false
@@ -2511,6 +2504,11 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
         // 启动查新版本 / 刚升级完显示一次本次更新内容
         .modifier(DDReleaseNotesModifier())
         .onReceive(DYLikeSyncCenter.shared.$lastChange) { feed.applyExternalLikeChange($0) }
+        .modifier(DYSharedLinkOpener(bridge: bridge))
+        .environment(\.dyOpenLiveRoom, { room in
+            DYSearchSession.transition { searchSession = nil }
+            enterFeedLive(room)
+        })
     }
 
     @ViewBuilder
@@ -2542,7 +2540,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
     /// - 平放/外屏：视频铺满；够宽时评论从右侧滑出（视频缩窄），窄屏走底部 sheet
     /// - 半折叠：视频自动缩到一多半，另一半常驻评论（宽>高→左右分；高>宽→上下分）
     /// 右侧评论栏宽度（没有右侧栏 = 0）；布局和顶栏共用同一算法
-    private var commentItem: DYAweme? { tab == .follow ? followCommentItem : (current?.live == nil ? current : nil) }
+    private var commentItem: DYAweme? { tab == .follow ? followList.selectedItem(followCurrentID) : (current?.live == nil ? current : nil) }
 
     private var horizontalCommentStatus: Bool {
         (bookFoldComments || (duoLandscapeWindow && showComments))
@@ -2620,7 +2618,6 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             withAnimation(.easeOut(duration: 0.2)) { DYImmersiveState.shared.on.toggle() }
         case .toggleComments:
             guard tab != .live else { return }
-            if !showComments, tab == .follow { followCommentItem = DYTwoFingerCurrentVideo.video }
             guard commentItem != nil else { return }
             authorTarget = nil
             let pad = DYHalfFoldPad.shared
@@ -2664,7 +2661,7 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
                              onAuthor: { a in authorTarget = a.author },
                              onLogin: { showAppLogin = true },
                              onToast: { showToast($0) }, onComments: { item in
-                                 followCommentItem = item
+                                 guard followCurrentID == item.id else { return }
                                  let pad = DYHalfFoldPad.shared
                                  if pad.engaged { pad.reopen() }
                                  else if pad.padLayoutLive, showComments { pad.minimize() }
@@ -2717,12 +2714,14 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             }
         }
         .onChange(of: live.entered) { _, entered in
-            guard !entered, liveFromFeed else { return }
-            liveFromFeed = false
-            DYLiveModel.log("DDFEEDLIVE back to recommend")
-            if tab == .live { selectTab(.recommend) }
+            guard !entered, let origin = liveOrigin else { return }
+            liveOrigin = nil
+            guard tab == .live else { return }
+            selectTab(origin.channel)
+            if origin.main == .messages { showMessages = true }
+            if origin.main == .mine { showMine = true }
         }
-        .onChange(of: tab) { _, t in if t != .live { liveFromFeed = false } }
+        .onChange(of: tab) { _, t in if t != .live { liveOrigin = nil } }
         // 沉浸模式：进度画成彩虹圈套在灵动岛 / 外屏前摄外面（设置里可关）
         .overlay {
             if showsIslandRing {
@@ -3327,7 +3326,16 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
 
     /// 推荐里刷到的直播 → 切到「直播」频道并直接进这一间（直播间页带弹幕、商品）
     private func enterFeedLive(_ room: DYLiveRoom) {
-        liveFromFeed = true
+        let source: DYMainTab = showMessages ? .messages : (showMine ? .mine : .home)
+        if source == .home, tab == .live, live.entered, live.currentID == room.id { return }
+        if liveOrigin == nil, source != .home || tab != .live {
+            liveOrigin = DYLiveOrigin(main: source, channel: tab)
+        }
+        authorTarget = nil
+        showComments = false
+        showSettings = false
+        showMessages = false
+        showMine = false
         selectTab(.live)
         live.open(room)
     }
@@ -3374,7 +3382,67 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
 
 }
 
+private struct DYLiveOrigin {
+    let main: DYMainTab
+    let channel: DYTab
+}
+
 struct DYWebTarget: Identifiable { let id = UUID(); let url: URL }
+
+/// 网页打开和退出属于同一次访问。保留推荐时，仍需刷新来源作者的关注状态。
+struct DYFeedWebPresentation: ViewModifier {
+    @Binding var web: DYWebTarget?
+    let bridge: DouyinBridge
+    var feed: DYFeedModel? = nil
+    var inRoom = false
+    var reload: (() -> Void)? = nil
+
+    /// 独立的分享主页也走同样的登录比对与作者关系刷新。
+    @MainActor struct Visit {
+        let author: String?
+        let login: Task<String, Never>
+
+        init(_ url: URL) {
+            author = DYShareLink.userSecUID(in: url)
+            login = Task { await DouyinBridge.loginFingerprint() }
+        }
+
+        func finish(bridge: DouyinBridge, reload: (() -> Void)? = nil, empty: Bool = false) async {
+            let before = await login.value
+            let after = await DouyinBridge.loginFingerprint()
+            if before != after || empty {
+                reload?()
+            } else if let author {
+                await bridge.refreshFollowAfterWeb(sec: author)
+            }
+        }
+    }
+    @State private var visit: Visit?
+
+    func body(content: Content) -> some View {
+        content
+            .fullScreenCover(item: $web, onDismiss: finish) { target in
+                DouyinWebScreen(start: target.url)
+            }
+            .onChange(of: web?.id, initial: true) { _, _ in
+                guard let web else { return }
+                visit = Visit(web.url)
+            }
+    }
+
+    private func finish() {
+        guard let finished = visit else { return }
+        visit = nil
+        Task { @MainActor in
+            let empty = !inRoom && feed?.offlinePlayback == false && feed?.items.isEmpty == true
+            await finished.finish(bridge: bridge, reload: {
+                guard web == nil, visit == nil, !inRoom else { return }
+                DYLiveModel.log("DDWEBDISMISS 登录变化或推荐为空，重新载入")
+                reload?()
+            }, empty: empty)
+        }
+    }
+}
 
 /// 右侧功能栏的几何：进度环外径 = 玻璃胶囊宽（50pt）；入口到胶囊的间距沿用胶囊到「更多」的间距（actionGroupSpacing）。
 /// 简洁/极简入口外圈的视频进度环。独立订阅 DDRailProgress，进度变化只重画这颗环。
@@ -3719,8 +3787,6 @@ struct DouyinFeedScreen: View {
             }
         }
         .modifier(DYHashtagFilterPresentation())
-        // 剪贴板里有抖音视频链接：回到 App 直接打开播放
-        .modifier(DYSharedLinkOpener(bridge: shared.bridge))
         .background(alignment: .topLeading) {
             DYDMMonitorHost()
         }
@@ -3790,8 +3856,6 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
     @State var showComments = false
     @State private var captionItem: DYAweme?
     @State private var web: DYWebTarget?
-    /// 打开网页那一刻的登录态指纹；关闭时对比，没变就不刷推荐
-    @State private var webLoginSnapshot: String?
     /// App 内登录页（关注页「登录」等入口）
     @State private var showAppLogin = false
     @State private var showSettings = false
@@ -3803,8 +3867,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         return .recommend
     }()
     @StateObject private var live = DYLiveModel()
-    /// 从推荐流点进的直播间：退出直播间就回推荐原位（不留在直播频道）
-    @State private var liveFromFeed = false
+    /// 头像、搜索或推荐卡片进房时记录来源，普通直播预览进房仍退回预览。
+    @State private var liveOrigin: DYLiveOrigin?
     @State var searchSession: DYSearchSession?
     @State private var searchIsSplit = false
     private var showSearch: Bool { searchSession != nil }
@@ -3889,7 +3953,10 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         max(DYDuoMetrics.windowSafeTop, DYDuoMetrics.isDuoHardware ? 0 : contentTopInset, 8)
     }
 
-    private var commentAweme: DYAweme? { (tab == .follow ? visibleVideo : (current?.live == nil ? current : nil)) ?? captionItem }
+    private var commentAweme: DYAweme? {
+        if tab == .follow { return followList.selectedItem(followCurrentID) }
+        return (current?.live == nil ? current : nil) ?? captionItem
+    }
     private var horizontalCommentStatus: Bool {
         (bookFoldComments || (duoLandscapeWindow && showComments))
             && !showSearch && authorTarget == nil && tab != .live && commentAweme != nil
@@ -3931,10 +3998,6 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         .dyGestureGuide(eligible: twoFingerEnabled && authorTarget == nil, channels: DYClassicChannelDrag.order.map(\.title))
         .modifier(DYSearchPresentation(bridge: bridge, session: $searchSession, isSplit: $searchIsSplit,
                                       onOpen: { showComments = false }))
-        .environment(\.dyOpenLiveRoom, { room in
-            DYSearchSession.transition { searchSession = nil }
-            enterFeedLive(room)
-        })
         .onChange(of: showComments) { _, shown in
             if shown { searchSession = nil }
             else { captionItem = nil }
@@ -3957,29 +4020,8 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                              offlineInteractionBridge: bridge)
                 .onAppear { DDPlayback.shared.beginSettingsCover(settingsCoverID) }
         }
-        .fullScreenCover(item: $web, onDismiss: {
-            // 人还在直播间里（点礼物去官网）时只关网页：重置直播会把人甩出直播间
-            if tab == .live, live.entered { return }
-            // 只是逛了一圈（比如看作者主页网页版）、登录态没变：保持原推荐，别把人看到一半的视频刷掉。
-            // 登录 / 过验证 / 换账号（指纹变了）才重开签名页刷推荐。
-            Task { @MainActor in
-                let unchanged = await DouyinBridge.loginFingerprint() == webLoginSnapshot
-                // 指纹没变但推荐本来就是空的/坏的（被验证墙挡住才去开的网页）：照样重刷救人
-                let brokenFeed = !feed.offlinePlayback && feed.items.isEmpty
-                if unchanged && !brokenFeed {
-                    DYLiveModel.log("DDWEBDISMISS login 没变，推荐不刷")
-                } else {
-                    DYLiveModel.log("DDWEBDISMISS login\(unchanged ? "没变但推荐为空" : "变了")，重读登录态刷推荐")
-                    reloadAfterLogin()
-                }
-                webLoginSnapshot = nil
-            }
-        }) { t in
-            DouyinWebScreen(start: t.url)
-        }
-        .onChange(of: web != nil) { _, open in
-            if open { Task { @MainActor in webLoginSnapshot = await DouyinBridge.loginFingerprint() } }
-        }
+        .modifier(DYFeedWebPresentation(web: $web, bridge: bridge, feed: feed,
+                                        inRoom: tab == .live && live.entered, reload: reloadAfterLogin))
         .sheet(isPresented: $showAppLogin, onDismiss: { reloadAfterLogin() }) { DYAppLoginScreen() }
         .modifier(DYSessionLostAlert { showAppLogin = true })
         .onChange(of: bridge.followSession) { _, _ in
@@ -4012,6 +4054,11 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
         // 启动查新版本 / 刚升级完显示一次本次更新内容
         .modifier(DDReleaseNotesModifier())
         .onReceive(DYLikeSyncCenter.shared.$lastChange) { feed.applyExternalLikeChange($0) }
+        .modifier(DYSharedLinkOpener(bridge: bridge))
+        .environment(\.dyOpenLiveRoom, { room in
+            DYSearchSession.transition { searchSession = nil }
+            enterFeedLive(room)
+        })
     }
 
     private var systemTabs: some View {
@@ -4440,12 +4487,15 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             }
         }
         .onChange(of: live.entered) { _, entered in
-            guard !entered, liveFromFeed else { return }
-            liveFromFeed = false
-            DYLiveModel.log("DDFEEDLIVE back to recommend")
-            if tab == .live { selectTab(.recommend) }
+            guard !entered, let origin = liveOrigin else { return }
+            liveOrigin = nil
+            guard tab == .live else { return }
+            if origin.main != .home {
+                tab = origin.channel
+                mainTab = origin.main
+            } else { selectTab(origin.channel) }
         }
-        .onChange(of: tab) { _, t in if t != .live { liveFromFeed = false } }
+        .onChange(of: tab) { _, t in if t != .live { liveOrigin = nil } }
         // 沉浸模式（底栏按钮或更多菜单）同时藏时间 / 信号（根视图按 DDStatusBarPolicy 藏）
         .onChange(of: statusBarImmersive, initial: true) { _, on in DDStatusBarPolicy.shared.immersive = on }
         .onChange(of: coverStatusHidden, initial: true) { _, on in DDStatusBarPolicy.shared.concept = on }
@@ -4521,9 +4571,12 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
                          onLogin: { showAppLogin = true },
                          onToast: { showToast($0) },
                          onComments: { item in
-                             visibleVideo = item
+                             guard followCurrentID == item.id else { return }
                              authorTarget = nil
-                             showComments = true
+                             let pad = DYHalfFoldPad.shared
+                             if pad.engaged { pad.reopen() }
+                             else if pad.padLayoutLive, showComments { pad.minimize() }
+                             else { showComments = true }
                          },
                          onShowRecommendations: { selectTab(.recommend) },
                          retainedList: followList,
@@ -4578,8 +4631,18 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
 
     /// 推荐里刷到的直播 → 切到「直播」频道并直接进这一间（直播间页带弹幕、商品）
     private func enterFeedLive(_ room: DYLiveRoom) {
-        liveFromFeed = true
-        selectTab(.live)
+        let source: DYMainTab = mainTab
+        if source == .home, tab == .live, live.entered, live.currentID == room.id { return }
+        if liveOrigin == nil, source != .home || tab != .live {
+            liveOrigin = DYLiveOrigin(main: source, channel: tab)
+        }
+        authorTarget = nil
+        showComments = false
+        showSettings = false
+        if mainTab != .home {
+            tab = .live
+            mainTab = .home
+        } else { selectTab(.live) }
         live.open(room)
     }
 
@@ -5182,10 +5245,10 @@ struct DYUpstreamVideoPage: View {
     private func railSlots(_ fg: Color) -> [DYRailSlot] {
         var out = [
             DYRailSlot(id: "douyin.like", icon: liked ? "heart.fill" : "heart", text: DYFormat.count(item.stats.digg + (liked ? 1 : 0)),
-                       tint: liked ? theme.status.danger.color(for: scheme) : fg, action: onLike),
-            DYRailSlot(id: "douyin.comments", icon: "ellipsis.bubble", text: DYFormat.count(item.stats.comment), tint: fg, action: onComments),
+                       tint: liked ? theme.status.danger.color(for: scheme) : fg, label: "点赞，" + DYFormat.count(item.stats.digg + (liked ? 1 : 0)), action: onLike),
+            DYRailSlot(id: "douyin.comments", icon: "ellipsis.bubble", text: DYFormat.count(item.stats.comment), tint: fg, label: "评论，" + DYFormat.count(item.stats.comment), action: onComments),
             DYRailSlot(id: "douyin.collect", icon: collected ? "star.fill" : "star", text: DYFormat.count(item.stats.collect + (collected ? 1 : 0)),
-                       tint: collected ? theme.status.warning.color(for: scheme) : fg, action: onCollect),
+                       tint: collected ? theme.status.warning.color(for: scheme) : fg, label: "收藏，" + DYFormat.count(item.stats.collect), action: onCollect),
         ]
         if !chromeMode.usesRail { out.append(DYRailSlot(id: "douyin.search", icon: "magnifyingglass", tint: fg, action: onSearch)) }
         // 原来的全屏（铺满）键换成转发，铺满收进「更多」；转发弹概念同款对话框，尖角指着这颗
@@ -5273,6 +5336,7 @@ struct DYClassicVideoPage: View {
     @Environment(\.toolbarVerticalEdge) private var verticalBarEdge
     @Environment(\.dyClassicBottomBar) private var bottomBar
     @Environment(\.duoInlineVideoNavigation) private var inlineNavigation
+    @Environment(\.dyTouchpadEngaged) private var touchpadEngaged
     @Environment(\.dyConceptChrome) private var conceptChrome
     @AppStorage(DYConceptMetrics.capsuleLeftKey) private var capsuleLeftSetting = false
     @AppStorage(DYDuoStatusPrefs.alignOuterKey) private var alignOuter = false
@@ -5517,7 +5581,7 @@ struct DYClassicVideoPage: View {
         .preference(key: DYActiveVideoActionsKey.self,
                     value: systemBars && isCurrent && !inlineNavigation ? toolbarActions(fg) : nil)
         .preference(key: DYTouchpadActionsKey.self,
-                    value: isCurrent && !inlineNavigation ? DYTouchpadActions(id: item.id, view: AnyView(actions(fg).padding(.vertical, 8).ddMediaGlassCapsule())) : nil)
+                    value: isCurrent && touchpadEngaged ? DYTouchpadActions(id: item.id, view: AnyView(actions(fg).padding(.vertical, 8).ddMediaGlassCapsule())) : nil)
         .overlay(alignment: .bottom) {
             if dm.showInput { DYDanmakuBar(model: dm, focused: $danmakuFocused, onSend: sendDanmaku).padding(.bottom, max(insets.bottom, 0) + 4) }
         }
